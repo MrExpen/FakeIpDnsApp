@@ -52,4 +52,10 @@
         </None>
     </ItemGroup>
 
+    <ItemGroup>
+      <Content Include="..\..\versions.json">
+        <Link>versions.json</Link>
+      </Content>
+    </ItemGroup>
+
 </Project>
