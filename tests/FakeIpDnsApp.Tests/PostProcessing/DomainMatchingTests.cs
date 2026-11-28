@@ -195,8 +195,8 @@ public sealed class DomainMatchingTests
     [Fact]
     public async Task EmptyDomainsList_RangeIsNotUsedForMatching()
     {
-        // Как в коде: configs[] без доменов не участвует в сопоставлении (в README описано иначе -
-        // расхождение документов и кода зафиксировано в AGENTS.md).
+        // configs[] без доменов и без источников в сопоставлении не участвует: подмены нет ни для какого
+        // домена (так же это описано в README и docs/domain-sources.md).
         var config = TestConfigs.Config(TestConfigs.Range("""[]"""));
         using var harness = await AppHarness.CreateAsync(config);
 

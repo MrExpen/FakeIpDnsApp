@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Frozen;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq;
@@ -10,6 +9,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using DnsServerCore.ApplicationCommon;
 using FakeIpDnsApp.Allocators;
+using FakeIpDnsApp.DomainSources;
 using FakeIpDnsApp.Extensions;
 using FakeIpDnsApp.Services;
 using TechnitiumLibrary;
@@ -33,10 +33,20 @@ public sealed class App : IDnsApplication, IDnsPostProcessor
     private bool IgnoreCase;
     private uint MaxTtl;
 
-    private FrozenDictionary<string, int> DomainToRange = null!;
-    private FrozenDictionary<string, int>.AlternateLookup<ReadOnlySpan<char>> Lookup;
+    /// <summary>
+    /// Текущий снимок доменов: подменяется одной ссылкой (<see cref="Volatile.Write{T}(ref T?, T)"/>),
+    /// читается <see cref="TryGetRangeConfig"/> без локов.
+    /// </summary>
+    private DomainSnapshot Snapshot = DomainSnapshot.Empty;
 
-    private List<RangeConfig> Configs = null!;
+    /// <summary>Фоновый цикл обновления списков доменов; null, если у конфигов своих источников нет.</summary>
+    private DomainSourceUpdater? DomainSources;
+
+    /// <summary>Загрузчик источника; null - обычный HTTP. Тесты подменяют его фейковым до InitializeAsync.</summary>
+    private IDomainSourceDownloader? DomainDownloader = null;
+
+    /// <summary>Поколение текущего обновителя: запоздалый снапшот от уже освобождённого цикла отбрасывается.</summary>
+    private int SnapshotGeneration;
 
     public Task InitializeAsync(IDnsServer dnsServer, string? config)
     {
@@ -48,14 +58,10 @@ public sealed class App : IDnsApplication, IDnsPostProcessor
         var ipv4AllocatorFactory = new Ipv4AllocatorFactory();
         var ipv6AllocatorFactory = new Ipv6AllocatorFactory();
 
-        // ReSharper disable once ConditionIsAlwaysTrueOrFalseAccordingToNullableAPIContract
-        if (Configs is not null)
+        foreach (var rangeConfig in Snapshot.Configs)
         {
-            foreach (var rangeConfig in Configs)
-            {
-                ipv4AllocatorFactory.TryAdd(rangeConfig.Ipv4Allocator);
-                ipv6AllocatorFactory.TryAdd(rangeConfig.Ipv6Allocator);
-            }
+            ipv4AllocatorFactory.TryAdd(rangeConfig.Ipv4Allocator);
+            ipv6AllocatorFactory.TryAdd(rangeConfig.Ipv6Allocator);
         }
 
         Disabled = jsonConfig.GetPropertyValue("disabled", false);
@@ -83,10 +89,15 @@ public sealed class App : IDnsApplication, IDnsPostProcessor
         MaxTtl = jsonConfig.GetPropertyValue("maxTtl", 3600u);
         IgnoreCase = jsonConfig.GetPropertyValue("ignoreCase", true);
 
+        // ключи загрузки списков читаются до Dispose() прежнего IpMap: конфиг с плохим значением не должен
+        // выбрасывать уже работающий маппинг - той же логикой, что и проверка grpcAgentAddress выше
+        var domainOptions = DomainSourceOptions.Read(jsonConfig, dnsServer.ApplicationFolder);
+        ILogger domainLogger = jsonConfig.GetPropertyValue("logging", false)
+            ? new DnsServerLogger(dnsServer)
+            : NullLogger.Instance;
+
         var configs = new List<RangeConfig>();
-        var dictionary = IgnoreCase
-            ? new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
-            : new Dictionary<string, int>();
+        var sourceConfigs = new List<DomainSourceConfig>();
 
         foreach (var rangeConfig in jsonConfig.GetProperty("configs").EnumerateArray())
         {
@@ -107,28 +118,64 @@ public sealed class App : IDnsApplication, IDnsPostProcessor
                 continue;
             }
 
-            var domains = rangeConfig.ReadArray("domains");
+            var sourceConfig = DomainSourceConfig.Read(rangeConfig, rangeConfig.ReadArray("domains"), domainLogger);
 
-            if (domains is null || domains.Length == 0)
+            // диапазон участвует в сопоставлении, если у него есть статические домены либо свои источники
+            if (!sourceConfig.HasDomains)
             {
                 continue;
             }
 
             configs.Add(parsedConfig);
-
-            foreach (var domain in domains)
-            {
-                dictionary.TryAdd(domain, configs.Count - 1);
-            }
+            sourceConfigs.Add(sourceConfig);
         }
 
-        Configs = configs;
+        // прежний цикл обновления освобождается до создания нового: двух фоновых циклов быть не должно
+        DomainSources?.Dispose();
+        DomainSources = null;
 
-        DomainToRange = IgnoreCase
-            ? dictionary.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase)
-            : dictionary.ToFrozenDictionary();
+        var generation = Volatile.Read(ref SnapshotGeneration) + 1;
+        Volatile.Write(ref SnapshotGeneration, generation);
 
-        Lookup = DomainToRange.GetAlternateLookup<ReadOnlySpan<char>>();
+        if (sourceConfigs.Exists(x => x.HasSources))
+        {
+            // загрузчик по умолчанию резолвит имя источника через сам сервер (DirectQueryAsync) и берёт
+            // прокси и режим IPv6 из его настроек; тесты подменяют его фейковым через DomainDownloader
+            var downloader = DomainDownloader ?? new DefaultDomainSourceDownloader(dnsServer, domainOptions.TimeoutSeconds);
+
+            var updater = new DomainSourceUpdater(
+                domainOptions,
+                configs,
+                sourceConfigs,
+                IgnoreCase,
+                domainLogger,
+                downloader,
+                publish: snapshot =>
+                {
+                    // снапшот от обновителя, которого уже заменили, текущим быть не должен
+                    if (Volatile.Read(ref SnapshotGeneration) == generation)
+                    {
+                        Volatile.Write(ref Snapshot, snapshot);
+                    }
+                },
+                // fetchViaFakeRange: за списком идём на фейковый адрес источника, а пару фейковый -> реальный
+                // в map создаёт само приложение - без неё правила nft ничего не транслируют
+                fakeRange: domainOptions.FetchViaFakeRange
+                    ? new FakeRangeGateway(dnsServer, () => IpMap!, MaxTtl, domainOptions.TimeoutSeconds)
+                    : null
+            );
+
+            // InitializeAsync сеть не ждёт: списки берутся с диска, фоновый цикл догонит их обновлением
+            DomainSources = updater;
+            updater.LoadFromDisk();
+            updater.Start();
+        }
+        else
+        {
+            Volatile.Write(
+                ref Snapshot,
+                DomainSnapshotBuilder.Build(configs, sourceConfigs, null, null, IgnoreCase, domainOptions.MaxDomains, domainLogger));
+        }
 
         return Task.CompletedTask;
     }
@@ -295,23 +342,8 @@ public sealed class App : IDnsApplication, IDnsPostProcessor
 
     private bool TryGetRangeConfig(string domain, [MaybeNullWhen(false)] out RangeConfig rangeConfig)
     {
-        foreach (var domainLevel in domain.EnumerateDomainLevels())
-        {
-            if (Lookup.TryGetValue(domainLevel, out var rangeIndex))
-            {
-                if (rangeIndex < 0 || rangeIndex >= Configs.Count)
-                {
-                    rangeConfig = null;
-                    return false;
-                }
-
-                rangeConfig = Configs[rangeIndex];
-                return true;
-            }
-        }
-
-        rangeConfig = null;
-        return false;
+        // снимок целиком (словарь плюс диапазоны) подменяется одной ссылкой, поэтому чтение согласовано
+        return Volatile.Read(ref Snapshot).TryGetRangeConfig(domain, out rangeConfig);
     }
 
     private async Task<IpLease<TUnit>> AllocateAndMapIpAddress<TUnit>(
@@ -345,6 +377,7 @@ public sealed class App : IDnsApplication, IDnsPostProcessor
 
     public void Dispose()
     {
+        DomainSources?.Dispose();
         IpMap?.Dispose();
     }
 
