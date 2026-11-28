@@ -30,8 +30,10 @@
 
 Тесты **есть** (`dotnet test FakeIpDnsApp.sln -c Release`, проект `tests/FakeIpDnsApp.Tests`, xunit): 173 теста на
 кольцо аллокатора, `IpLease`, фабрики аллокаторов и `IPAddressRange`, 103 теста post-processing самого `App`
-(сопоставление домена, подмена A/AAAA/CNAME, кэш фейковых адресов, TTL, разбор конфига, сбой бэкенда) и 15 тестов
-на `LocalNftIpMap` (какой скрипт `nft` собирается и сколько запусков процесса уходит на одну аренду).
+(сопоставление домена, подмена A/AAAA/CNAME, кэш фейковых адресов, TTL, разбор конфига, сбой бэкенда), 15 тестов
+на `LocalNftIpMap` (какой скрипт `nft` собирается и сколько запусков процесса уходит на одну аренду) и 138 тестов
+загрузки списков доменов (`DomainSources/`: имена, форматы, дисковая копия, снимок, фоновый цикл, загрузчик,
+`FakeRangeGateway`; `PostProcessing/AppDomainSourcesTests.cs` — whole-прогон `InitializeAsync` + `PostProcessAsync`).
 Тесты `App` гоняют реальный `App.PostProcessAsync` через фейковый `IDnsServer`/`IDnsCache`/`IIpMap` (`Support/`), а сам
 тестовый csproj ссылается на хостовые DLL **копируемыми** ссылками — `dotnet test` требует заполненного `libs\`
 (`.\build\get-libs.ps1`). Хостовые сборки при этом попадают только в `tests\...\bin\`, а `package.ps1` публикует
@@ -41,7 +43,11 @@
 
 Сам `NftRunner` (запуск процесса `nft`) тестами не покрыт: `nft` — это Linux. `LocalNftIpMap` покрыт через
 фейковый `INftRunner` (`Support/FakeNftRunner.cs`), который пишет каждый скрипт и отвечает заготовленным
-результатом. Полный прогон недоступен с Windows-машины: локально проверяются компиляция, тесты и состав архива.
+результатом. Также не покрыт реальным сетевым прогоном `DefaultDomainSourceDownloader`: HTTP-транспорт
+проверяется `Support/LocalHttpTestServer.cs` на loopback, а `FakeRangeGateway` — фейковым `IDnsServer`
+(`FakeDnsServer`) и фейковым `IIpMap` (`FakeIpMap`); цепочки `nft` `output`/`forward`, которые дотранслируют
+соединение приложения с фейкового адреса на реальный, проверяются только на сервере.
+Полный прогон недоступен с Windows-машины: локально проверяются компиляция, тесты и состав архива.
 
 ## Карта репозитория
 
@@ -62,12 +68,25 @@ src/FakeIpDnsApp/
                           DnsDatagramExtensions (extension-участники C# 14)
   Services/               IIpMap, LocalNftIpMap (nft CLI), INftRunner/NftRunner/NftRunResult (запуск
                           `nft --file -`), ILogger, DnsServerLogger, NullLogger
+  DomainSources/          DomainSourceOptions/Config (ключи конфига), DomainName + DomainListParser (разбор
+                          форматов), DomainSourceStore + DomainSourceEntry (дисковая копия), DomainSnapshot +
+                          DomainSnapshotBuilder (снимок «домен → диапазон»), DomainSourceUpdater (фоновый цикл),
+                          IDomainSourceDownloader + DefaultDomainSourceDownloader (HTTP/file, два режима),
+                          DirectQueryDnsClient (разрешение имени источника через сервер),
+                          IFakeRangeGateway + FakeRangeGateway (фейковый адрес источника: аренда из своего
+                          диапазона и пара фейковый → реальный в map)
+docs/domain-sources.md   документация по загрузке списков: форматы, приоритеты, дисковая копия, режимы
 tests/FakeIpDnsApp.Tests/ xunit-тесты: IPAddressRangeTests.cs, Allocators/ (кольцо, TryReturn, IpLease,
                           фабрики, многопоточность), PostProcessing/ (App: домены, подмена A/AAAA/CNAME, кэш,
-                          TTL, конфиг, сбой IIpMap), Nft/ (LocalNftIpMap: скрипты nft, занятый ключ map,
-                          число запусков), Support/ (TestRanges, TestConfigs, DnsMessages, FakeDnsServer,
+                          TTL, конфиг, сбой IIpMap, AppDomainSourcesTests), Nft/ (LocalNftIpMap: скрипты nft,
+                          занятый ключ map, число запусков), DomainSources/ (имена, парсер, копии, снимок,
+                          цикл обновления, загрузчик, FakeRangeGateway), SampleData/ (образец raw- и JSON-списка),
+                          Support/ (TestRanges, TestConfigs, DnsMessages, FakeDnsServer,
                           FakeDnsCache, FakeIpMap, FakeNftRunner, FakeLogger, MapAttempt, QueryOutcome,
-                          AppHarness — фейковый хост и прогон `App.PostProcessAsync`)
+                          AppHarness — фейковый хост и прогон `App.PostProcessAsync`; DomainSourceTestKit,
+                          FakeDomainSourceDownloader, FakeFakeRangeGateway, TempCacheDirectory,
+                          LocalHttpTestServer,
+                          DomainSourceApp — фейковый источник и доступ к полям `App`)
 libs/                     собранные хостовые DLL (gitignored) — их нужно иметь до первой сборки
 .deps/                    клонированные upstream-репозитории по тегам (gitignored)
 ```
@@ -85,16 +104,22 @@ detached checkout на теге и при смене версии переклю
 
 1. `InitializeAsync(dnsServer, config)` — разбор `dnsApp.config`: создание аллокаторов, создание единственного
    `IIpMap` — локального `LocalNftIpMap` (ключ `grpcAgentAddress` роняет `InitializeAsync` с
-   `NotSupportedException`), построение `FrozenDictionary<string,int> домен → индекс диапазона`
-   и `AlternateLookup<ReadOnlySpan<char>>`. Существующие аллокаторы **переиспользуются** при перечитывании
-   конфига (`Configs` из прошлого вызова добавляются в новые фабрики), чтобы кольцо адресов не сбрасывалось.
-2. `PostProcessAsync(...)` — фильтр (`IN`, `StandardQuery`, `NoError`, есть ответ, тип A/AAAA, домен найден),
-   затем выдача аренды из аллокатора → `IIpMap.CreateMappingsAsync` (одна команда `add element` на всю аренду)
-   → новый `DnsDatagram` с `TTL = min(TTL, maxTtl)`.
-3. Если маппинг не создался — `allocator.TryReturn(lease)` и повторное `throw`: адреса возвращаются в пул,
+   `NotSupportedException`), чтение ключов загрузки списков (`DomainSourceOptions.Read`,
+   `DomainSourceConfig.Read`) и построение снимка `DomainSnapshot` — `FrozenDictionary<string,int>`
+   домен → индекс диапазона вместе с самими диапазонами. Существующие аллокаторы **переиспользуются** при
+   перечитывании конфига (`Snapshot.Configs` из прошлого вызова добавляются в новые фабрики), чтобы кольцо
+   адресов не сбрасывалось.
+2. Если у хотя бы одного `configs[]` есть `domainSources`/`excludeSources` — создаётся `DomainSourceUpdater`:
+   `LoadFromDisk()` строит первый снимок по дисковым копиям (сеть на этом этапе не трогается), `Start()`
+   поднимает фоновый цикл (`PeriodicTimer` по `domainRefreshIntervalMinutes`), который условным GET обновляет
+   копии и публикует новый снимок через `Volatile.Write`. Прежний обновитель освобождается до создания нового.
+3. `PostProcessAsync(...)` — фильтр (`IN`, `StandardQuery`, `NoError`, есть ответ, тип A/AAAA, домен найден
+   в текущем снимке), затем выдача аренды из аллокатора → `IIpMap.CreateMappingsAsync` (одна команда
+   `add element` на всю аренду) → новый `DnsDatagram` с `TTL = min(TTL, maxTtl)`.
+4. Если маппинг не создался — `allocator.TryReturn(lease)` и повторное `throw`: адреса возвращаются в пул,
    только если кольцо пула всё ещё стоит на конце этой аренды.
-4. `Dispose()` обязан освободить `IpMap` (у `LocalNftIpMap` освобождать нечего, но контракт `IDnsApplication`
-   это требует).
+5. `Dispose()` обязан освободить `IpMap` (у `LocalNftIpMap` освобождать нечего, но контракт `IDnsApplication`
+   это требует) и фоновый цикл обновления списков.
 
 ## Инварианты (ломать нельзя)
 
@@ -132,6 +157,16 @@ detached checkout на теге и при смене версии переклю
 9. **Маппинг делает только локальный `nft`.** `IIpMap` реализует один класс; `grpcAgentAddress` в конфиге обязан
    падать с `NotSupportedException`, а не молча игнорироваться. Возвращать второго бэкенда можно только вместе с
    новой абстракцией и с обновлением тестов (прежний контракт `Protos/ipMap.proto` удалён целиком).
+10. **Списки доменов — неизменяемый снимок, который подменяется одной ссылкой.** Чтение идёт из
+    `Volatile.Read(ref Snapshot)`, никаких локов на пути запроса; новый снимок носит **те же** `RangeConfig` и
+    их аллокаторы, поэтому обновление списков не сбрасывает позицию кольца. `InitializeAsync` сеть не ждёт
+    (первый снимок — по дисковым копиям), фоновых циклов не бывает больше одного (перечитывание конфига
+    освобождает прежний `DomainSourceUpdater`), недоступный источник не меняет список — работает дисковая
+    копия. HTTP-обмен с источником — только через `IDomainSourceDownloader` (тесты подменяют её фейком,
+    сеть тестам не нужна), фейковый адрес источника в режиме `fetchViaFakeRange` — только через
+    `IFakeRangeGateway` (тесты подменяют его фейком, `FakeFakeRangeGateway`), имя источника разрешается только
+    через `DirectQueryAsync` (обычный `ResolveAsync` прошёл бы через `PostProcessAsync`, и приложение
+    подменило бы себе адрес источника).
 
 ## Конвенции кода
 
@@ -155,9 +190,10 @@ detached checkout на теге и при смене версии переклю
 - Ключ `grpcAgentAddress` из конфигов 4.2.x **не поддерживается**: любой конфиг, где этот ключ есть (даже с пустым
   значением), роняет `InitializeAsync` с `NotSupportedException`. Из поставляемого `dnsApp.config` он убран в 4.3.0,
   маппинг делает только локальный `nft` — на Windows приложение не работает вовсе.
-- **`domains: []` в коде означает «диапазон не участвует в сопоставлении»** (`App.cs` делает `continue`), а README
-  описывает `[]` как catch-all для всех прочих доменов. Это расхождение документов и кода: прежде чем «чинить»,
-  решите, какая сторона правильная, и обновите обе.
+- **`domains: []` в коде означает «у диапазона нет своих доменов»**: без `domainSources`/`excludeSources`
+  `App.cs` делает `continue` (диапазон в сопоставлении не участвует), с источниками — участвует (с 4.4.0).
+  README описывает `[]` как catch-all для всех прочих доменов. Это расхождение документов и кода: прежде чем
+  «чинить», решите, какая сторона правильная, и обновите обе.
 - `disabled` (корневой) и `disabled` внутри элемента `configs[]` — разные вещи; корневой читается как `disabled`
   (исторический баг с `disable` исправлен в 4.2.7).
 - `maxTtl` ограничивает TTL ответа и передаётся `IIpMap.CreateMappingsAsync`, но локальный `nft` его не использует
@@ -169,6 +205,12 @@ detached checkout на теге и при смене версии переклю
   собственного `/110` из своего `/48` — раздел «Какой брать диапазон» в README).
 - `logging` (значение по умолчанию в `App.cs` — `false`) включает логирование `nft`-действий через
   `IDnsServer.WriteLog`: строка на вызов `CreateMappingsAsync` и строка на освобождение занятого ключа.
+  С 4.4.0 туда же пишутся строки загрузки списков доменов (режим обращения к источнику и адрес, разбор,
+  возраст протухшей копии, пересборка снимка, обрезка `maxDomains`).
+- `fetchViaFakeRange` — один глобальный ключ (`false`); у источника в `configs[]` своего режима нет и добавлять
+  его туда нельзя. В этом режиме `FakeRangeGateway` арендует адрес источника из того `configs[]`, которому
+  принадлежит этот URL (у общего URL — из первого), и добавляет в map пару фейковый → реальный; хост источника
+  в `domains` для этого не нужен.
 
 ## Известные расхождения и долги
 
@@ -182,6 +224,12 @@ detached checkout на теге и при смене версии переклю
   обе ошибки.
 - `Cache && ответ содержит CNAME` — обходной путь (`Hack for CNAME`) через `DnsServer.DirectQueryAsync` с типом
   `ANY`; он зависит от API DNS Server 15.x и при обновлении хоста его надо перепроверять.
+- Режим `fetchViaFakeRange: true` на реальном `nft` не проверялся: `FakeRangeGateway` создаёт только пары в
+  map, а цепочки `output`/`forward`, которые транслируют пакет с фейкового адреса на реальный, настраивает
+  оператор. Тесты проверяют аренду и пару в map на фейковом `IIpMap`, не реальный `nft`.
+  Без таких правил загрузка кончится таймаутом. Проверять на сервере.
+- `maxDomains` по умолчанию (200 000) выбран как «десятки мегабайт на снимок», фактическое потребление памяти
+  в реальной конфигурации не измерялось.
 
 ## Частые задачи
 
@@ -196,6 +244,14 @@ detached checkout на теге и при смене версии переклю
 - **Поменять команду `nft`**: генерация скриптов — `GetAddScript`/`GetDeleteScript`/`GetTarget` в
   `Services/LocalNftIpMap.cs`, запуск процесса — `Services/NftRunner.cs`. После правки должны остаться зелёными
   тесты `tests/FakeIpDnsApp.Tests/Nft/LocalNftIpMapTests.cs` (они сравнивают текст скрипта и число запусков).
+- **Добавить формат списка или источник**: разбор — `DomainSources/DomainListParser.cs` (и валидация имени в
+  `DomainName.cs`), транспорт и режимы обращения — `DomainSources/DefaultDomainSourceDownloader.cs`, фейковый
+  адрес источника — `DomainSources/FakeRangeGateway.cs`, приоритеты
+  множества доменов — `DomainSources/DomainSnapshotBuilder.cs`, цикл и дисковая копия — `DomainSourceUpdater.cs`
+  и `DomainSourceStore.cs`. Тесты — `tests/FakeIpDnsApp.Tests/DomainSources/` (сеть заменяется
+  `FakeDomainSourceDownloader`), документация — `docs/domain-sources.md` и таблица README.
+- **Ключ загрузки списков**: корневые — в `DomainSourceOptions.Read`, на элемент `configs[]` — в
+  `DomainSourceConfig.Read`; затем `dnsApp.config`, таблица README, `docs/domain-sources.md` и CHANGELOG.
 
 ## Чего не делать
 
@@ -209,7 +265,11 @@ detached checkout на теге и при смене версии переклю
 - Не искать `nft` на Windows локально: `nft` — это Linux, логика маппинга проверяется тестами через
   `FakeNftRunner`.
 - Не переименовывать `FakeIpDnsApp` (ни сборку, ни namespace) и не возвращать старое имя `FakeIpRouting`.
-- Не писать в `README.md`/`CHANGELOG.md` утверждения, которых нет в коде, — про `domains: []` это особенно актуально.
+- Не писать в `README.md`/`CHANGELOG.md` утверждения, которых нет в коде, — про `domains: []` это особенно
+  актуально.
+- Не ходить в сеть из `InitializeAsync` и не поднимать второй фоновый цикл обновления списков (см. инвариант 10);
+  не менять таблицы/цепочки `nft` в `LocalNftIpMap` «для режима `fetchViaFakeRange`» — их создаёт оператор.
+- Не давать источнику собственного ключа режима загрузки: `fetchViaFakeRange` один и он в корне конфига.
 
 ## Коммиты
 
