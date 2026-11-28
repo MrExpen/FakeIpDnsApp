@@ -91,19 +91,50 @@ public sealed class ConfigTests
     }
 
     [Fact]
-    public async Task GrpcAgentAddress_SelectsGrpcIpMapBackend()
+    public async Task GrpcAgentAddress_ThrowsNotSupported()
     {
+        // gRPC-агент удалён: конфиг из 4.2.x с этим ключом должен падать, а не молча остаться без маппинга
         using var app = new App();
         var server = new FakeDnsServer();
 
         var config = TestConfigs.Config(TestConfigs.Range(), grpcAgentAddress: "http://127.0.0.1:5000");
-        await app.InitializeAsync(server, config);
 
-        Assert.IsType<GrpcIpMap>(AppHarness.PeekIpMap(app));
+        var exception = await Assert.ThrowsAsync<NotSupportedException>(async () =>
+            await app.InitializeAsync(server, config));
+
+        Assert.Contains("grpcAgentAddress", exception.Message);
+        Assert.Null(AppHarness.PeekIpMap(app));
     }
 
     [Fact]
-    public async Task EmptyGrpcAgentAddress_SelectsLocalNftIpMapBackend()
+    public async Task GrpcAgentAddressOfAnyValue_ThrowsNotSupported()
+    {
+        // пустое значение тоже legacy-ключ: его нужно убрать из конфига целиком
+        using var app = new App();
+        var server = new FakeDnsServer();
+
+        var config = TestConfigs.Config(TestConfigs.Range(), grpcAgentAddress: "");
+
+        await Assert.ThrowsAsync<NotSupportedException>(async () =>
+            await app.InitializeAsync(server, config));
+    }
+
+    [Fact]
+    public async Task GrpcAgentAddressDoesNotBreakWorkingIpMap()
+    {
+        // неудачное перечитывание конфига не должно выбрасывать IpMap, который уже работает
+        using var harness = await AppHarness.CreateAsync(TestConfigs.Ipv4());
+
+        var config = TestConfigs.Config(TestConfigs.Range(), grpcAgentAddress: "http://127.0.0.1:5000");
+
+        await Assert.ThrowsAsync<NotSupportedException>(async () =>
+            await harness.InitializeAsync(config));
+
+        Assert.False(harness.IpMap.IsDisposed);
+    }
+
+    [Fact]
+    public async Task NoBackendKeys_SelectsLocalNftIpMapBackend()
     {
         using var app = new App();
         var server = new FakeDnsServer();

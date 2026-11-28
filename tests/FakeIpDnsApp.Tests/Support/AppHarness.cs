@@ -12,10 +12,10 @@ namespace FakeIpDnsApp.Tests.Support;
 
 /// <summary>
 /// Каркас тестов post-процессора: настоящее приложение <see cref="App"/> с фейковым DNS-сервером
-/// и фейковым <see cref="IIpMap"/> вместо nft/gRPC-агента.
+/// и фейковым <see cref="IIpMap"/> вместо локального nft.
 ///
 /// IIpMap подменяется записью в приватное поле App.IpMap сразу после InitializeAsync: тесты не требуют
-/// ни nft (это Linux), ни запущенного gRPC-агента, но проходят через весь реальный код приложения.
+/// nft (это Linux), но проходят через весь реальный код приложения.
 /// </summary>
 public sealed class AppHarness : IDisposable
 {
@@ -28,7 +28,7 @@ public sealed class AppHarness : IDisposable
 
     public FakeDnsServer Server { get; }
 
-    /// <summary>Тот самый map, который приложение использует вместо nft/агента.</summary>
+    /// <summary>Тот самый map, который приложение использует вместо nft.</summary>
     public FakeIpMap IpMap { get; }
 
     public IPEndPoint ClientEndpoint { get; } = new(IPAddress.Parse("10.20.0.5"), 40000);

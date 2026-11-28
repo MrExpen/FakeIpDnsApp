@@ -10,8 +10,9 @@ namespace FakeIpDnsApp.Tests.Support;
 
 /// <summary>
 /// Фейковый <see cref="IIpMap"/>: записывает каждую попытку создать маппинг и умеет падать по <see cref="FailWith"/>.
-/// Подменяет и локальный nft, и gRPC-агента: <see cref="AppHarness"/> ставит его в приватное поле App.IpMap
-/// после InitializeAsync, чтобы тесты не зависели ни от nft (Linux), ни от запущенного агента.
+/// Подменяет локальный nft: <see cref="AppHarness"/> ставит его в приватное поле App.IpMap после
+/// InitializeAsync, чтобы тесты post-процессора не зависели от nft (это Linux). Сам <see cref="LocalNftIpMap"/>
+/// тестируется отдельно - через <see cref="FakeNftRunner"/>.
 /// </summary>
 public sealed class FakeIpMap : IIpMap
 {
@@ -20,7 +21,7 @@ public sealed class FakeIpMap : IIpMap
     /// <summary>Все обращения к бэкенду, включая провалившиеся.</summary>
     public IReadOnlyList<MapAttempt> Attempts => AttemptList;
 
-    /// <summary>Если задан - <see cref="CreateMappingsAsync"/> бросает его, как упавший nft или агент.</summary>
+    /// <summary>Если задан - <see cref="CreateMappingsAsync"/> бросает его, как упавший nft.</summary>
     public Exception? FailWith { get; set; }
 
     public bool IsDisposed { get; private set; }
@@ -38,7 +39,7 @@ public sealed class FakeIpMap : IIpMap
     public IReadOnlyList<KeyValuePair<IPAddress, IPAddress>> Mappings =>
         [.. AttemptList.Where(x => !x.Failed).SelectMany(x => x.Mappings)];
 
-    /// <summary>TTL, переданный бэкенду в каждом вызове (для gRPC-агента это maxTtl из конфига).</summary>
+    /// <summary>TTL, переданный бэкенду в каждом вызове (из конфига это maxTtl; локальный nft его не использует).</summary>
     public IReadOnlyList<uint> Ttls => [.. AttemptList.Select(x => x.Ttl)];
 
     public int AttemptCount => AttemptList.Count;

@@ -61,23 +61,24 @@ public sealed class App : IDnsApplication, IDnsPostProcessor
         Disabled = jsonConfig.GetPropertyValue("disabled", false);
         Cache = jsonConfig.GetPropertyValue("cache", true);
 
+        // gRPC-агент удалён полностью: маппинг делает только локальный nft. Ключ проверяется до
+        // создания IpMap: dnsApp.config из предыдущих версий не должен остаться работать молча без
+        // маппинга, а неудачное перечитывание конфига не должно выбрасывать уже работающий IpMap.
+        if (jsonConfig.TryGetProperty("grpcAgentAddress", out _))
+        {
+            throw new NotSupportedException(
+                "grpcAgentAddress is no longer supported: mapping works only through the local nft. Remove the key from dnsApp.config.");
+        }
+
         IpMap?.Dispose();
 
-        var grpcAgentAddress = jsonConfig.GetPropertyValue("grpcAgentAddress", null);
-        if (!string.IsNullOrWhiteSpace(grpcAgentAddress))
-        {
-            IpMap = GrpcIpMap.Create(grpcAgentAddress);
-        }
-        else
-        {
-            IpMap = new LocalNftIpMap(
-                jsonConfig.GetPropertyValue("logging", false) ? new DnsServerLogger(dnsServer) : NullLogger.Instance,
-                jsonConfig.GetPropertyValue("ipv4TableName", "vpn"),
-                jsonConfig.GetPropertyValue("ipv6TableName", "vpn"),
-                jsonConfig.GetPropertyValue("ipv4MapName", "fakeip_map"),
-                jsonConfig.GetPropertyValue("ipv6MapName", "fakeip6_map")
-            );
-        }
+        IpMap = new LocalNftIpMap(
+            jsonConfig.GetPropertyValue("logging", false) ? new DnsServerLogger(dnsServer) : NullLogger.Instance,
+            jsonConfig.GetPropertyValue("ipv4TableName", "vpn"),
+            jsonConfig.GetPropertyValue("ipv6TableName", "vpn"),
+            jsonConfig.GetPropertyValue("ipv4MapName", "fakeip_map"),
+            jsonConfig.GetPropertyValue("ipv6MapName", "fakeip6_map")
+        );
 
         MaxTtl = jsonConfig.GetPropertyValue("maxTtl", 3600u);
         IgnoreCase = jsonConfig.GetPropertyValue("ignoreCase", true);
