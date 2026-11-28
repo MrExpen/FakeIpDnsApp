@@ -26,12 +26,15 @@
 | Сборка | `dotnet build FakeIpDnsApp.sln -c Release` |
 | Тесты аллокаторов, диапазонов, post-processing и nft-маппинга | `dotnet test FakeIpDnsApp.sln -c Release` |
 | Архив для установки | `.\build\package.ps1` (`-SkipBuild`, `-Version 4.2.9`) |
+| Сравнение хранилища маппингов с `ConcurrentDictionary` | `dotnet run -c Release benchmarks\FakeIpDnsApp.Benchmarks` (BenchmarkDotNet), `... -- --memory` — байт на запись |
 | Собираться против установленного сервера | `dotnet build -p:LibDir="C:\Program Files\DnsServerApp"` |
 
-Тесты **есть** (`dotnet test FakeIpDnsApp.sln -c Release`, проект `tests/FakeIpDnsApp.Tests`, xunit): 173 теста на
-кольцо аллокатора, `IpLease`, фабрики аллокаторов и `IPAddressRange`, 103 теста post-processing самого `App`
-(сопоставление домена, подмена A/AAAA/CNAME, кэш фейковых адресов, TTL, разбор конфига, сбой бэкенда) и 15 тестов
-на `LocalNftIpMap` (какой скрипт `nft` собирается и сколько запусков процесса уходит на одну аренду).
+Тесты **есть** (`dotnet test FakeIpDnsApp.sln -c Release`, проект `tests/FakeIpDnsApp.Tests`, xunit): 360 тестов —
+173 на кольцо аллокатора, `IpLease`, фабрики аллокаторов и `IPAddressRange`, 119 post-processing самого `App`
+(сопоставление домена, подмена A/AAAA/CNAME, кэш фейковых адресов, TTL, разбор конфига, сбой бэкенда, ключи
+хранилища маппинга), 53 на хранилище маппингов (`Ipv4MappingStore`, `Ipv6MappingStore`, `MappingCapacityPlanner`,
+16 потоков) и 15 тестов на `LocalNftIpMap` (какой скрипт `nft` собирается и сколько запусков процесса уходит
+на одну аренду).
 Тесты `App` гоняют реальный `App.PostProcessAsync` через фейковый `IDnsServer`/`IDnsCache`/`IIpMap` (`Support/`), а сам
 тестовый csproj ссылается на хостовые DLL **копируемыми** ссылками — `dotnet test` требует заполненного `libs\`
 (`.\build\get-libs.ps1`). Хостовые сборки при этом попадают только в `tests\...\bin\`, а `package.ps1` публикует
@@ -54,20 +57,27 @@ build/package.ps1         dotnet publish -> dist/FakeIpDnsApp-<version>.zip (п�
 src/FakeIpDnsApp/
   App.cs                  IDnsApplication + IDnsPostProcessor: разбор конфига и вся логика подмены
   dnsApp.config           поставляемый конфиг (копируется в вывод, попадает в архив)
-  RangeConfig.cs          диапазон + лимиты адресов на домен
+  RangeConfig.cs          диапазон + лимиты адресов на домен + его аллокаторы и хранилища маппинга
   IPAddressRange.cs       парсинг CIDR и формата A-B, Equals/GetHashCode (по ним ключ аллокатора)
   DomainLevelEnumerable.cs  итератор уровней домена для поиска по FrozenDictionary
   Allocators/             BaseIpAllocator, Ipv4/Ipv6Allocator (+Factory), IpLease, IpAddressMath
+  Mapping/                BaseMappingStore (открытая адресация, линейный пробинг, 32 шарды, seqlock-чтение),
+                          Ipv4MappingStore (uint), Ipv6MappingStore (UInt128), MappingCapacityPlanner +
+                          MappingStoreSizing / MappingMemoryPlan / RangeCapacityRequest (ёмкость и байты)
   Extensions/             DomainExtensions, EnumerableExtensions, IpAddressExtensions,
                           DnsDatagramExtensions (extension-участники C# 14)
   Services/               IIpMap, LocalNftIpMap (nft CLI), INftRunner/NftRunner/NftRunResult (запуск
                           `nft --file -`), ILogger, DnsServerLogger, NullLogger
 tests/FakeIpDnsApp.Tests/ xunit-тесты: IPAddressRangeTests.cs, Allocators/ (кольцо, TryReturn, IpLease,
                           фабрики, многопоточность), PostProcessing/ (App: домены, подмена A/AAAA/CNAME, кэш,
-                          TTL, конфиг, сбой IIpMap), Nft/ (LocalNftIpMap: скрипты nft, занятый ключ map,
-                          число запусков), Support/ (TestRanges, TestConfigs, DnsMessages, FakeDnsServer,
-                          FakeDnsCache, FakeIpMap, FakeNftRunner, FakeLogger, MapAttempt, QueryOutcome,
-                          AppHarness — фейковый хост и прогон `App.PostProcessAsync`)
+                          TTL, конфиг, сбой IIpMap, ключи хранилища маппинга), Mapping/ (хранилище: попадание,
+                          промах, истечение, переполнение шарды, TryTakeExpiredAddress, план ёмкости, 16 потоков),
+                          Nft/ (LocalNftIpMap: скрипты nft, занятый ключ map,
+                          число запусков), Support/ (TestRanges, TestConfigs, DnsMessages, DnsServerMessages,
+                          FakeDnsServer, FakeDnsCache, FakeIpMap, FakeNftRunner, FakeLogger, MapAttempt,
+                          QueryOutcome, TestTimeProvider, AppHarness — фейковый хост и прогон `App.PostProcessAsync`)
+benchmarks/FakeIpDnsApp.Benchmarks/ BenchmarkDotNet 0.14: скорость и байт на запись против ConcurrentDictionary.
+                          В архив не попадает (package.ps1 публикует только src\FakeIpDnsApp)
 libs/                     собранные хостовые DLL (gitignored) — их нужно иметь до первой сборки
 .deps/                    клонированные upstream-репозитории по тегам (gitignored)
 ```
@@ -83,14 +93,19 @@ detached checkout на теге и при смене версии переклю
 
 ## Как устроен поток данных
 
-1. `InitializeAsync(dnsServer, config)` — разбор `dnsApp.config`: создание аллокаторов, создание единственного
+1. `InitializeAsync(dnsServer, config)` — разбор `dnsApp.config`: создание аллокаторов, расчёт ёмкости
+   хранилищ маппинга (`MappingCapacityPlanner.Plan` по `maxEntries`, размерам диапазонов и
+   `mappingMemoryLimitBytes`; факты пишутся в журнал), создание единственного
    `IIpMap` — локального `LocalNftIpMap` (ключ `grpcAgentAddress` роняет `InitializeAsync` с
    `NotSupportedException`), построение `FrozenDictionary<string,int> домен → индекс диапазона`
-   и `AlternateLookup<ReadOnlySpan<char>>`. Существующие аллокаторы **переиспользуются** при перечитывании
-   конфига (`Configs` из прошлого вызова добавляются в новые фабрики), чтобы кольцо адресов не сбрасывалось.
+   и `AlternateLookup<ReadOnlySpan<char>>`. Существующие аллокаторы **и хранилища** **переиспользуются** при
+   перечитывании конфига (`Configs` из прошлого вызова добавляются в новые фабрики), чтобы кольцо адресов и
+   уже выданные пары не сбрасывались; ёмкость хранилища при этом остаётся прежней до перезапуска.
 2. `PostProcessAsync(...)` — фильтр (`IN`, `StandardQuery`, `NoError`, есть ответ, тип A/AAAA, домен найден),
-   затем выдача аренды из аллокатора → `IIpMap.CreateMappingsAsync` (одна команда `add element` на всю аренду)
-   → новый `DnsDatagram` с `TTL = min(TTL, maxTtl)`.
+   затем поиск фейкового адреса по реальному адресу ответа в хранилище (`reuseMappings: true`): попадание ничего
+   не арендует и не дёргает `nft`. На промах — выдача аренды из аллокатора → `IIpMap.CreateMappingsAsync`
+   (одна команда `add element` на всю аренду) → запись пар в хранилище → новый `DnsDatagram`
+   с `TTL = min(TTL, maxTtl)`. Если аллокатор отдал меньше адресов, чем доменов, ответ урезается до выданного.
 3. Если маппинг не создался — `allocator.TryReturn(lease)` и повторное `throw`: адреса возвращаются в пул,
    только если кольцо пула всё ещё стоит на конце этой аренды.
 4. `Dispose()` обязан освободить `IpMap` (у `LocalNftIpMap` освобождать нечего, но контракт `IDnsApplication`
@@ -132,6 +147,17 @@ detached checkout на теге и при смене версии переклю
 9. **Маппинг делает только локальный `nft`.** `IIpMap` реализует один класс; `grpcAgentAddress` в конфиге обязан
    падать с `NotSupportedException`, а не молча игнорироваться. Возвращать второго бэкенда можно только вместе с
    новой абстракцией и с обновлением тестов (прежний контракт `Protos/ipMap.proto` удалён целиком).
+10. **Хранилище маппингов ключуется реальным адресом и не растёт.** Ключ — реальный адрес (`uint` для IPv4,
+    `UInt128` для IPv6), а не домен: один реальный адрес на многих доменах даёт одну запись. Ёмкость
+    выделяется один раз при создании (`MappingCapacityPlanner.Size`): не меньше запрошенной, но не больше числа
+    адресов диапазона и не больше бюджета `mappingMemoryLimitBytes`; в рантайме таблица не растёт и горячий путь
+    (`TryGet`/`TryPut`) не аллокирует. Инвалидация ленивая: истёкшая запись — промах, её слот остаётся занятым
+    (ключ не обнуляется, иначе рвётся цепочка пробинга) и идёт как первое подходящее место для новой записи;
+    фоновго свипа, таймеров и `delete element` в `nft` нет. Время жизни записи — одна константа
+    `mappingTimeout`, отдельно от `maxTtl` (TTL ответа). Возврат адреса истёкшей записи в пул
+    (`TryTakeExpiredAddress`) выключен по умолчанию (`returnExpiredAddresses: false`) и требует
+    `maxTtl <= mappingTimeout`: запись из `nft`-map живёт неопределённо, и вернуть её адрес — значит выдать
+    адрес, который всё ещё маппится на старый реальный адрес.
 
 ## Конвенции кода
 
@@ -162,6 +188,14 @@ detached checkout на теге и при смене версии переклю
   (исторический баг с `disable` исправлен в 4.2.7).
 - `maxTtl` ограничивает TTL ответа и передаётся `IIpMap.CreateMappingsAsync`, но локальный `nft` его не использует
   (см. инвариант 7).
+- `reuseMappings` (`true`) — искать ли фейковый адрес в хранилище по реальному адресу. С `false` каждый запрос
+  берёт следующий адрес кольца; тесты обхода кольца (`CacheTests`, `AddressReplacementTests`) работают именно так.
+- `mappingTimeout` (`3600`) — время жизни записи хранилища. `maxEntries` (`65536`) и `mappingMemoryLimitBytes`
+  (`268435456`) задают ёмкость на каждый диапазон: она урезается до размера диапазона и до бюджета, факт
+  пишется в журнал DNS Server (`maxEntries: requested N entries, set M ...`).
+- `returnExpiredAddresses` (`false`) включает возврат адреса истёкшей записи в пул через `gcInterval +
+  returnSafetyMargin` секунд после истечения. Если `maxTtl > mappingTimeout`, ключ выключается сам и пишет в
+  журнал причину — иначе адрес мог бы быть выдан повторно, оставаясь в `nft`-map на старом реальном адресе.
 - Размер диапазона ограничен `int.MaxValue` адресов — это `BaseIpAllocator.MaxRangeSize`, чтобы количество
   адресов аренды всегда помещалось в `int`. Крупнейший CIDR — `/2` для IPv4 и `/98` для IPv6: `/1` и `/97` —
   ровно `2^31` адресов, на один больше лимита; `0.0.0.0/0` и `::/0` отвергаются.
@@ -182,6 +216,10 @@ detached checkout на теге и при смене версии переклю
   обе ошибки.
 - `Cache && ответ содержит CNAME` — обходной путь (`Hack for CNAME`) через `DnsServer.DirectQueryAsync` с типом
   `ANY`; он зависит от API DNS Server 15.x и при обновлении хоста его надо перепроверять.
+- Запись хранилища маппингов живёт `mappingTimeout`, а пара в `nft`-map — неопределённо (её снимает только
+  внешний очиститель). Поэтому `gcInterval` и `returnSafetyMargin` — допущение о чужом скрипте: если оператор
+  чистит map чаще или реже, задержка возврата адреса в пул неверна, и `returnExpiredAddresses` лучше держать
+  выключенным.
 
 ## Частые задачи
 
@@ -196,6 +234,13 @@ detached checkout на теге и при смене версии переклю
 - **Поменять команду `nft`**: генерация скриптов — `GetAddScript`/`GetDeleteScript`/`GetTarget` в
   `Services/LocalNftIpMap.cs`, запуск процесса — `Services/NftRunner.cs`. После правки должны остаться зелёными
   тесты `tests/FakeIpDnsApp.Tests/Nft/LocalNftIpMapTests.cs` (они сравнивают текст скрипта и число запусков).
+- **Поменять ёмкость или время жизни хранилища маппингов**: `Mapping/MappingCapacityPlanner.cs`
+  (`DefaultShardCount`, `MaxShardCount`, `MaxLoadPercent`, `MinimumEntries`, `Size`, `Plan`), значения по
+  умолчанию ключей — в `App.InitializeAsync`. Проверить, что совпадают `tests/FakeIpDnsApp.Tests/Mapping/` и
+  `PostProcessing/MappingStoreConfigTests.cs`.
+- **Замерить память и скорость хранилища**: `dotnet run -c Release benchmarks\FakeIpDnsApp.Benchmarks -- --memory`
+  (байт на запись против `ConcurrentDictionary`) и `dotnet run -c Release benchmarks\FakeIpDnsApp.Benchmarks`
+  (BenchmarkDotNet). Числа фиксируются в README, раздел «Хранилище маппингов и память».
 
 ## Чего не делать
 
@@ -204,6 +249,10 @@ detached checkout на теге и при смене версии переклю
 - Не коммитить `libs/`, `.deps/`, `bin/`, `obj/`, `dist/`, `.idea/`.
 - Не править ничего внутри `.deps\`.
 - Не менять `TargetFramework`/`LangVersion` в `FakeIpDnsApp.csproj` и не возвращать поддержку .NET 8/9.
+- Не переключать ключ хранилища маппингов на домен и не хранить в записи отдельный TTL (`min(TTL, maxTtl)`): это
+  снова десятки байт на запись и дублирование одного реального адреса на многих доменах (инвариант 10).
+- Не растить таблицу хранилища в рантайме, не добавлять в него фоновый свип, таймеры и очистку по расписанию,
+  и не включать `returnExpiredAddresses` без `maxTtl <= mappingTimeout`.
 - Не возвращать gRPC-агента, `GrpcIpMap`, `ipMap.proto` и ключ `grpcAgentAddress` без новой абстракции `IIpMap`
   и без тестов на неё.
 - Не искать `nft` на Windows локально: `nft` — это Linux, логика маппинга проверяется тестами через
