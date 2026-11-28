@@ -1,0 +1,46 @@
+#!/usr/sbin/nft -f
+#
+# FALLBACK / MATCHES-THE-SHIPPED-APP variant of nft/output-chain.nft.
+#
+# Same behaviour as nft/output-chain.nft, but the tables are per address family:
+# `table ip vpn` and `table ip6 vpn`. This is the layout FakeIpDnsApp talks to today:
+# Services/LocalNftIpMap.cs builds `add element ip  <ipv4TableName> <ipv4MapName>` and
+# `add element ip6 <ipv6TableName> <ipv6MapName>`, and those commands only ever see tables of
+# the matching family. Use this file when `nft list tables` shows `table ip vpn` and/or
+# `table ip6 vpn` (or when you do not intend to change the families used by the app).
+#
+# Install only one of the two files: with both installed you get two output NAT chains, one
+# per layout, and only the one whose maps the app actually fills will ever translate anything.
+#
+# Table/map names come from dnsApp.config keys ipv4TableName, ipv6TableName, ipv4MapName,
+# ipv6MapName (defaults: vpn, vpn, fakeip_map, fakeip6_map). Ranges: replace the matches
+# below with your own configs[].ipV4Range / configs[].ipV6Range.
+#
+# If the maps already exist, delete the `map` blocks below before applying: nft aborts the
+# whole file when a command fails.
+
+table ip vpn {
+	map fakeip_map {
+		type ipv4_addr : ipv4_addr
+		flags dynamic
+	}
+
+	chain output {
+		type nat hook output priority -100; policy accept;
+
+		ip daddr 198.18.0.0/15 counter dnat to ip daddr map @fakeip_map
+	}
+}
+
+table ip6 vpn {
+	map fakeip6_map {
+		type ipv6_addr : ipv6_addr
+		flags dynamic
+	}
+
+	chain output {
+		type nat hook output priority -100; policy accept;
+
+		ip6 daddr fc00::/110 counter dnat to ip6 daddr map @fakeip6_map
+	}
+}

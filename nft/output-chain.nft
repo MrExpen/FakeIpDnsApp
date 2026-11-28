@@ -1,0 +1,67 @@
+#!/usr/sbin/nft -f
+#
+# Router-side fake -> real restoration for traffic the ROUTER ITSELF generates.
+#
+# The existing setup only restores fake addresses in the `forward` chain, i.e. for client
+# traffic that is routed through the router. Traffic originated by the router (most notably the
+# DNS server fetching a domain list from a domain that was resolved to a fake-range address)
+# never reaches the forward chain: it enters netfilter at the `output` hook and keeps its fake
+# destination, so it is routed to the dummy interface and dies there.
+#
+# This file adds a `type nat hook output` chain that performs the same map lookup as the
+# forward chain. DNAT at the output hook makes the kernel re-run the FIB lookup for the new
+# destination (ip_route_me_harder()), so the packet leaves through the interface of the REAL
+# address. No policy routing (meta mark + ip rule) is required for this to work.
+#
+# LAYOUT OF THIS FILE: one inet table holding both maps and both address families.
+# `meta nfproto ipv4` / `meta nfproto ipv6` select which map is used for which protocol.
+#
+# BEFORE INSTALLING - CHECK THE ADDRESS FAMILY OF THE TABLES.
+# Tables in different families are separate objects even when they share a name: `table inet vpn`
+# and `table ip vpn` coexist and never share maps. FakeIpDnsApp (Services/LocalNftIpMap.cs)
+# currently writes elements with the families `ip` and `ip6`:
+#
+#     add element ip  vpn fakeip_map  { ... }
+#     add element ip6 vpn fakeip6_map { ... }
+#
+# Those commands do not see an inet table at all - against a purely inet layout nft answers
+# "No such file or directory; did you mean table 'vpn' in family inet?". So:
+#
+#   * operator created `table inet vpn`  -> install this file, but the app must address the
+#     inet family too (currently it does not, see docs/nft-output-chain.md);
+#   * operator created `table ip vpn` / `table ip6 vpn` (what the shipped app expects today)
+#     -> install nft/output-chain-per-family.nft instead.
+#
+# Check what exists on the router:  nft list tables
+# Verify the whole setup:           scripts/verify-output-chain.sh
+#
+# The ranges in the match below are the shipped defaults from src/FakeIpDnsApp/dnsApp.config
+# ("198.18.0.0/15" and "fc00::/110"). Replace them with the ranges of your own configs[]
+# entries. The match is not strictly required - a map lookup miss simply performs no
+# translation - but it states the intent and keeps unrelated traffic out of the map lookup.
+#
+# If the maps already exist (`nft list map inet vpn fakeip_map`), delete the two `map` blocks
+# below before applying: nft aborts the whole file when a command fails.
+
+table inet vpn {
+	map fakeip_map {
+		type ipv4_addr : ipv4_addr
+		flags dynamic
+	}
+
+	map fakeip6_map {
+		type ipv6_addr : ipv6_addr
+		flags dynamic
+	}
+
+	# Restores fake destinations of locally generated packets.
+	# Chain type nat + hook output + priority -100 (the standard dstnat value): the NAT core
+	# runs after conntrack, evaluates this chain for the first packet of a flow only, and the
+	# kernel re-routes the packet after the destination is rewritten.
+	chain output {
+		type nat hook output priority -100; policy accept;
+
+		meta nfproto ipv4 ip daddr 198.18.0.0/15 counter dnat ip to ip daddr map @fakeip_map
+		meta nfproto ipv6 ip6 daddr fc00::/110 counter dnat ip6 to ip6 daddr map @fakeip6_map
+	}
+}
