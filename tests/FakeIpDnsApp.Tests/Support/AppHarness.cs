@@ -4,6 +4,7 @@ using System.Linq;
 using System.Net;
 using System.Reflection;
 using System.Threading.Tasks;
+using FakeIpDnsApp.Mapping;
 using FakeIpDnsApp.Services;
 using TechnitiumLibrary.Net.Dns;
 using TechnitiumLibrary.Net.Dns.ResourceRecords;
@@ -23,6 +24,11 @@ public sealed class AppHarness : IDisposable
         typeof(App).GetField("IpMap", BindingFlags.NonPublic | BindingFlags.Instance)
         ?? throw new InvalidOperationException(
             "у App нет приватного поля IpMap: каркас тестов разошёлся с App.");
+
+    private static readonly FieldInfo ConfigsField =
+        typeof(App).GetField("Configs", BindingFlags.NonPublic | BindingFlags.Instance)
+        ?? throw new InvalidOperationException(
+            "у App нет приватного поля Configs: каркас тестов разошёлся с App.");
 
     public App Application { get; }
 
@@ -138,5 +144,35 @@ public sealed class AppHarness : IDisposable
     public void Dispose()
     {
         Application.Dispose();
+    }
+
+    /// <summary>Строки, которые приложение написало в лог DNS-сервера.</summary>
+    public IReadOnlyList<string> LogMessages => Server.LogMessages;
+
+    /// <summary>Хранилища маппингов IPv4 текущего конфига: по одному на каждый диапазон.</summary>
+    public IReadOnlyList<Ipv4MappingStore> Ipv4Stores => GetStores<Ipv4MappingStore>("Ipv4Store");
+
+    /// <summary>Хранилища маппингов IPv6 текущего конфига: по одному на каждый диапазон.</summary>
+    public IReadOnlyList<Ipv6MappingStore> Ipv6Stores => GetStores<Ipv6MappingStore>("Ipv6Store");
+
+    private IReadOnlyList<TStore> GetStores<TStore>(string propertyName)
+    {
+        var configs = ConfigsField.GetValue(Application) as System.Collections.IEnumerable
+            ?? throw new InvalidOperationException(
+                "App.Configs не читается: по всей видимости, приложение не инициализировано.");
+
+        var stores = new List<TStore>();
+
+        foreach (var rangeConfig in configs)
+        {
+            var store = rangeConfig!.GetType().GetProperty(propertyName)?.GetValue(rangeConfig);
+
+            if (store is not null)
+            {
+                stores.Add((TStore)store);
+            }
+        }
+
+        return stores;
     }
 }

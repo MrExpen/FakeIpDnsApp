@@ -268,9 +268,17 @@ public sealed class AddressReplacementTests
 
         var addresses = new List<IPAddress>();
 
-        foreach (var domain in new[] { "a.test", "b.test", "c.test", "d.test" })
+        foreach (var (domain, realIp) in new[]
         {
-            harness.SetUpstreamIpv4(domain, "93.184.216.34");
+            ("a.test", "1.1.1.1"),
+            ("b.test", "2.2.2.2"),
+            ("c.test", "3.3.3.3"),
+            ("d.test", "4.4.4.4")
+        })
+        {
+            // у каждого домена свой реальный адрес: иначе хранилище маппингов отдавало бы всем один
+            // фейковый адрес, а тест про порядок витка кольца
+            harness.SetUpstreamIpv4(domain, realIp);
             var outcome = await harness.QueryAsync(domain, DnsResourceRecordType.A);
             addresses.AddRange(outcome.Addresses);
         }

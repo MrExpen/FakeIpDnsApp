@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net;
+using System.Numerics;
 using FakeIpDnsApp.Allocators;
 
 namespace FakeIpDnsApp.Tests.Support;
@@ -50,5 +51,35 @@ public static class TestRanges
         var bytes = address.GetAddressBytes();
 
         return ((uint)bytes[0] << 24) | ((uint)bytes[1] << 16) | ((uint)bytes[2] << 8) | bytes[3];
+    }
+
+    public static uint ToUInt32(string address)
+    {
+        return ToUInt32(IPAddress.Parse(address));
+    }
+
+    /// <summary>Числовое значение IPv6-адреса: те же 16 байт, что читает аллокатор и хранилище маппингов.</summary>
+    public static UInt128 ToUInt128(IPAddress address)
+    {
+        var bytes = address.GetAddressBytes();
+        ulong high = 0;
+        ulong low = 0;
+
+        for (var i = 0; i < 8; i++)
+        {
+            high = (high << 8) | bytes[i];
+        }
+
+        for (var i = 8; i < 16; i++)
+        {
+            low = (low << 8) | bytes[i];
+        }
+
+        return new UInt128(high, low);
+    }
+
+    public static UInt128 ToUInt128(string address)
+    {
+        return ToUInt128(IPAddress.Parse(address));
     }
 }
