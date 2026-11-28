@@ -5,7 +5,7 @@ DNS-приложение (DNS App) для [Technitium DNS Server](https://techni
 маршрутам (VPN, балансировщик, прокси).
 
 Приложение работает как DNS post-processor: сервер резолвит домен обычным способом, а FakeIpDnsApp подменяет ответ
-адресами из диапазонов и обновляет маппинг в `nft` (или в удалённом агенте по gRPC).
+адресами из диапазонов и обновляет маппинг в локальном `nft`.
 
 Проект вынесен в отдельный репозиторий: он собирается **без** исходников Technitium DNS Server, ссылки на хостовые
 сборки нужны только на время компиляции.
@@ -13,9 +13,9 @@ DNS-приложение (DNS App) для [Technitium DNS Server](https://techni
 ## Требования
 
 - Technitium DNS Server 15.x, собранный под .NET 10 (приложение целится в `net10.0` и использует C# 14).
-- Для режима `nft` (без `grpcAgentAddress`): Linux, `nft` в `PATH`, процесс DNS-сервера с правами на изменение
-  правил (`root` или `CAP_NET_ADMIN`). На Windows этот режим не работает — используйте gRPC-агента.
-- Для режима gRPC: отдельно запущенный агент, реализующий сервис из `src/FakeIpDnsApp/Protos/ipMap.proto`.
+- Linux, `nft` в `PATH`, процесс DNS-сервера с правами на изменение правил (`root` или `CAP_NET_ADMIN`).
+  Маппинг делает только локальный `nft`, поэтому на Windows приложение не работает: gRPC-агент удалён из кода
+  в 4.3.0 и второго способа отдать пару *фейковый → реальный* нет.
 
 ## Сборка
 
@@ -96,7 +96,6 @@ DNS Server, на которую вы ставите приложение.
             "domains": []
         }
     ],
-    "grpcAgentAddress": "http://127.0.0.1:5000",
     "ipv4TableName": "vpn",
     "ipv6TableName": "vpn",
     "ipv4MapName": "fakeip_map",
@@ -114,11 +113,15 @@ DNS Server, на которую вы ставите приложение.
 | `configs[].ipV4Range`, `ipV6Range` | — | CIDR (`198.18.0.0/15`) или диапазон (`198.18.0.0-198.19.255.255`). Не крупнее `int.MaxValue` адресов: крупнейший CIDR — `/2` для IPv4 и `/98` для IPv6. |
 | `configs[].maxIpv4AddressesPerDomain`, `maxIpv6AddressesPerDomain` | `1` | Сколько фейковых адресов выдать на один домен. |
 | `configs[].domains[]` | `[]` | Домены этого диапазона; `[]` — все домены, не описанные в других диапазонах. |
-| `grpcAgentAddress` | `null` | Если задан — маппинг уходит gRPC-агенту, иначе локальный `nft`. |
 | `ipv4TableName`, `ipv6TableName` | `vpn` | Имена `nft`-таблиц (`table inet <name>`). |
 | `ipv4MapName`, `ipv6MapName` | `fakeip_map`, `fakeip6_map` | Имена `nft`-map внутри этих таблиц. |
-| `maxTtl` | `3600` | TTL в ответе и время жизни маппинга в таблицах. |
+| `maxTtl` | `3600` | Ограничение TTL в ответе. В `nft`-map время жизни записи приложением не задаётся. |
 | `ignoreCase` | `true` | Регистронезависимый поиск домена в диапазонах. |
+| `logging` | `false` | Писать в журнал DNS Server строки о маппинге: добавление пары и освобождение занятого ключа map. |
+
+Ключ `grpcAgentAddress` из конфигов 4.2.x больше не поддерживается: `InitializeAsync` на него падает с
+`NotSupportedException`. Маппинг делает только локальный `nft`, поэтому этот ключ нужно из `dnsApp.config`
+убрать.
 
 ### Какой брать диапазон
 
@@ -145,8 +148,11 @@ IPv4 стоит брать из зарезервированного прост�
 
 - `App.cs` — точка входа: реализует `IDnsApplication` и `IDnsPostProcessor`.
 - `Allocators/` — выдача адресов из диапазона и возврат их по TTL.
-- `Services/LocalNftIpMap.cs` — ведёт `nft`-таблицы через `nft` CLI (`add`/`flush`).
-- `Services/GrpcIpMap.cs` — то же самое через gRPC-агента (для DNS-сервера на Windows или удаленного файрвола).
+- `Services/LocalNftIpMap.cs` — маппинг через `nft` CLI: один вызов `CreateMappingsAsync` собирает
+  `add element` со всеми парами leases, а если фейковый адрес уже занят другим реальным адресом —
+  освобождает его `delete element` и добавляет заново.
+- `Services/NftRunner.cs` — запуск `nft --file -`: скрипт уходит на stdin, поэтому сколько бы команд в нём
+  ни было, это один процесс и одна транзакция ядра (`INftRunner` выделена, чтобы это можно было тестировать).
 - `Extensions/`, `IPAddressRange.cs`, `RangeConfig.cs` — разбор диапазонов и работа с доменами.
 
 ## Лицензия
