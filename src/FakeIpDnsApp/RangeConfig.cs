@@ -1,4 +1,5 @@
 using FakeIpDnsApp.Allocators;
+using FakeIpDnsApp.Mapping;
 
 namespace FakeIpDnsApp;
 
@@ -6,6 +7,12 @@ public class RangeConfig
 {
     public Ipv4Allocator? Ipv4Allocator { get; }
     public Ipv6Allocator? Ipv6Allocator { get; }
+
+    /// <summary>Хранилище «реальный IPv4 -> фейковый IPv4» этого диапазона.</summary>
+    public Ipv4MappingStore? Ipv4Store { get; }
+
+    /// <summary>Хранилище «реальный IPv6 -> фейковый IPv6» этого диапазона.</summary>
+    public Ipv6MappingStore? Ipv6Store { get; }
 
     public int MaxIpv4AddressesPerDomain { get; }
     public int MaxIpv6AddressesPerDomain { get; }
@@ -17,11 +24,15 @@ public class RangeConfig
         Ipv4Allocator? ipv4Allocator,
         Ipv6Allocator? ipv6Allocator,
         int maxIpv4AddressesPerDomain,
-        int maxIpv6AddressesPerDomain)
+        int maxIpv6AddressesPerDomain,
+        Ipv4MappingStore? ipv4Store = null,
+        Ipv6MappingStore? ipv6Store = null)
     {
         Ipv4Allocator = ipv4Allocator;
         Ipv6Allocator = ipv6Allocator;
         MaxIpv4AddressesPerDomain = maxIpv4AddressesPerDomain;
         MaxIpv6AddressesPerDomain = maxIpv6AddressesPerDomain;
+        Ipv4Store = ipv4Store;
+        Ipv6Store = ipv6Store;
     }
 }
