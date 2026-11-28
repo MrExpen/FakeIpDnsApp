@@ -12,6 +12,24 @@
         <ProjectReference Include="..\..\src\FakeIpDnsApp\FakeIpDnsApp.csproj" />
     </ItemGroup>
 
+    <!--
+        Host contracts are needed to compile and to run the tests of App (DnsDatagram, IDnsServer, IDnsPostProcessor).
+        They are not inherited from the app project because there they are Private=false on purpose.
+        Here they are copied into the test output (Private is not set): the tests run out of the test bin folder,
+        which is never packed - build/package.ps1 publishes only src/FakeIpDnsApp.
+    -->
+    <ItemGroup>
+        <Reference Include="DnsServerCore.ApplicationCommon">
+            <HintPath>$(LibDir)DnsServerCore.ApplicationCommon.dll</HintPath>
+        </Reference>
+        <Reference Include="TechnitiumLibrary">
+            <HintPath>$(LibDir)TechnitiumLibrary.dll</HintPath>
+        </Reference>
+        <Reference Include="TechnitiumLibrary.Net">
+            <HintPath>$(LibDir)TechnitiumLibrary.Net.dll</HintPath>
+        </Reference>
+    </ItemGroup>
+
     <ItemGroup>
         <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.13.0" />
         <PackageReference Include="xunit" Version="2.9.2" />
