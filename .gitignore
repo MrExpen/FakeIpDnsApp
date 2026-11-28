@@ -3,6 +3,9 @@ bin/
 obj/
 dist/
 
+## BenchmarkDotNet report output (benchmarks/FakeIpDnsApp.Benchmarks)
+BenchmarkDotNet.Artifacts/
+
 ## Third-party reference assemblies (built by build/get-libs.ps1, never committed)
 libs/
 .deps/
