@@ -39,4 +39,13 @@
         </PackageReference>
     </ItemGroup>
 
+    <!--
+        Образцы источников: тесты подают их содержимое как ответ источника. Сеть тестам не нужна,
+        формат тот же, что у реальных «сырых» списков (*-raw.lst) и JSON-списков.
+    -->
+    <ItemGroup>
+        <Content Include="SampleData/RussiaInsideRawSample.lst" CopyToOutputDirectory="PreserveNewest" />
+        <Content Include="SampleData/DomainsSample.json" CopyToOutputDirectory="PreserveNewest" />
+    </ItemGroup>
+
 </Project>

@@ -1,0 +1,22 @@
+# образец «сырого» списка разрешённых доменов в формате itdoginfo/allow-domains (Russia/inside-raw.lst)
+# по домену на строку; зона задаётся ведущей точкой; мусорные строки обязаны пропускаться, а не ронять список
+
+.ua
+*.example.com
+example.com
+sub.example.org
+xn--e1aybc.xn--p1ai
+xn--80ak6aa92e.com
+psi.ua
+localhost
+EXAMPLE.COM
+.example.com.
+   sub.example.org   
+192.168.0.1
+under_score.example.com
+-lead.example.com
+trail-.example.com
+a..example.com
+пример.рф
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example.com
+a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.com

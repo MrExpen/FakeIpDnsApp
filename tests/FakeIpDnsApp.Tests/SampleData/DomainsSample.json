@@ -1,0 +1,8 @@
+[
+  { "domain": "json.example.com" },
+  { "domain": "*.zone.example.com" },
+  { "domain": "10.0.0.1" },
+  { "url": "https://not-a-domain.example" },
+  { "domain": "xn--80ak6aa92e.com" },
+  { "domain": "json.example.com" }
+]
