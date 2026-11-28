@@ -10,8 +10,23 @@
 
 - Тестовый проект `tests/FakeIpDnsApp.Tests` (xunit 2.9.2, `net10.0`) в `FakeIpDnsApp.sln`: 173 теста на
   `BaseIpAllocator` (обход кольца, переполнение счётчика, `TryReturn`, фабрики, 16 потоков), `IpLease` и
-  `IPAddressRange`. Проверяемые модули не ссылаются на хостовые DLL, поэтому тесты собираются и запускаются без
-  `libs\`. `App.cs`, `Services/` и `Protos/` не покрыты: им нужны `IDnsServer`, `nft` или gRPC-агент.
+  `IPAddressRange`.
+- 101 тест post-processing самого `App` (`tests/FakeIpDnsApp.Tests/PostProcessing/`): домены из списка и вне его
+  (поддомены, `ignoreCase`, класс/тип/OPCODE/RCODE запроса, пустой ANSWER, `disabled` у конфига и у приложения);
+  подмена A и AAAA — все адресные записи ответа, лимиты `maxIpv4AddressesPerDomain` / `maxIpv6AddressesPerDomain`
+  (в том числе `0` = без лимита и отсутствие ключа = 1), обход кольца и поведение на хвосте диапазона;
+  ответы с CNAME — в ответе остаются только адресные записи, имена записей = запрошенный домен, повторный запрос
+  берёт уже выданные адреса из кэша сервера и не тратит новый; кэш фейковых адресов (`cache: true` кладёт
+  подменённый ответ в `IDnsServer.DnsCache`, повторный запрос не расходует адрес, `cache: false` расходует
+  следующий); `maxTtl` (TTL записи = `min(TTL записи, maxTtl)`, значение по умолчанию, TTL уезжает бэкенду);
+  разбор `dnsApp.config` (`grpcAgentAddress` → `GrpcIpMap` против `LocalNftIpMap`, комментарии в JSON, ошибки
+  конфига, перечитывание конфига с сохранением позиции кольца и `Dispose()` прежнего `IIpMap`, `Dispose()` приложения
+  освобождает `IIpMap`); возврат выданных адресов в пул при сбое `IIpMap` (одиночная и мультиадресная аренда).
+  Хост для них — фейковые `IDnsServer`, `IDnsCache` и `IIpMap` из `Support/`, тестовый csproj ссылается на
+  хостовые DLL копируемыми ссылками: `dotnet test` требует заполненного `libs\`, в архив хостовые сборки
+  по-прежнему не попадают.
+- `LocalNftIpMap`, `GrpcIpMap` и `Protos/` тестами не покрыты и проверяются только прогоном на сервере:
+  `LocalNftIpMap` требует `nft` (Linux), `GrpcIpMap` — gRPC-агента.
 
 ### Changed
 

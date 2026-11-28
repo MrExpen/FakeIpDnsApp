@@ -24,19 +24,23 @@
 | Сдвинуть оба тега на другой релиз | `.\build\get-libs.ps1 -ReleaseVersion v15.6.1` |
 | Взять другой тег отдельно | `-DnsServerTag v15.6.1` / `-LibraryTag dns-server-v15.6.1` |
 | Сборка | `dotnet build FakeIpDnsApp.sln -c Release` |
-| Тесты аллокаторов и диапазонов | `dotnet test FakeIpDnsApp.sln -c Release` |
+| Тесты аллокаторов, диапазонов и post-processing | `dotnet test FakeIpDnsApp.sln -c Release` |
 | Архив для установки | `.\build\package.ps1` (`-SkipBuild`, `-Version 4.2.9`) |
 | Собираться против установленного сервера | `dotnet build -p:LibDir="C:\Program Files\DnsServerApp"` |
 
-Тесты **есть** (`dotnet test FakeIpDnsApp.sln -c Release`, проект `tests/FakeIpDnsApp.Tests`, xunit): кольцо
-аллокатора, `IpLease`, фабрики аллокаторов и `IPAddressRange`. Покрытые тестами модули не ссылаются на хостовые
-DLL, поэтому тесты собираются без `libs\`. CI **нет**. Проверка изменений = тесты + чистая сборка +
+Тесты **есть** (`dotnet test FakeIpDnsApp.sln -c Release`, проект `tests/FakeIpDnsApp.Tests`, xunit): 173 теста на
+кольцо аллокатора, `IpLease`, фабрики аллокаторов и `IPAddressRange` плюс 101 тест post-processing самого `App`
+(сопоставление домена, подмена A/AAAA/CNAME, кэш фейковых адресов, TTL, разбор конфига, сбой бэкенда). Тесты
+`App` гоняют реальный `App.PostProcessAsync` через фейковый `IDnsServer`/`IDnsCache`/`IIpMap` (`Support/`), а сам
+тестовый csproj ссылается на хостовые DLL **копируемыми** ссылками — `dotnet test` требует заполненного `libs\`
+(`.\build\get-libs.ps1`). Хостовые сборки при этом попадают только в `tests\...\bin\`, а `package.ps1` публикует
+только `src\FakeIpDnsApp` — инвариант 1 не ломается. CI **нет**. Проверка изменений = тесты + чистая сборка +
 `package.ps1` + прогон на сервере. Сейчас `dotnet build -c Release` (SDK 10.0.301, `libs\` заполнен) даёт
 **0 warnings, 0 errors**; держите эту планку.
 
-`App.cs`, `Services/` и `Protos/` тестами не покрыты: `App` требует `IDnsServer`, `LocalNftIpMap` требует `nft`, а
-`nft` — это Linux. `GrpcIpMap` проверяется только на сервере с агентом. Полный прогон недоступен с
-Windows-машины в режиме `nft`: локально проверяются компиляция, тесты и состав архива.
+`LocalNftIpMap`, `GrpcIpMap` и `Protos/` тестами не покрыты: `LocalNftIpMap` требует `nft`, а `nft` — это Linux,
+`GrpcIpMap` проверяется только на сервере с агентом. Полный прогон недоступен с Windows-машины в режиме `nft`:
+локально проверяются компиляция, тесты и состав архива.
 
 ## Карта репозитория
 
@@ -58,8 +62,11 @@ src/FakeIpDnsApp/
   Services/               IIpMap, LocalNftIpMap (nft CLI), GrpcIpMap (gRPC), ILogger,
                           DnsServerLogger, NullLogger
   Protos/ipMap.proto      контракт агента (csharp_namespace = IpGrpcMap)
-tests/FakeIpDnsApp.Tests/ xunit-тесты: Support/TestRanges.cs (помощники), IPAddressRangeTests.cs и
-                          Allocators/ (кольцо, TryReturn, IpLease, фабрики, многопоточность)
+tests/FakeIpDnsApp.Tests/ xunit-тесты: IPAddressRangeTests.cs, Allocators/ (кольцо, TryReturn, IpLease,
+                          фабрики, многопоточность), PostProcessing/ (App: домены, подмена A/AAAA/CNAME, кэш,
+                          TTL, конфиг, сбой IIpMap), Support/ (TestRanges, TestConfigs, DnsMessages,
+                          FakeDnsServer, FakeDnsCache, FakeIpMap, MapAttempt, QueryOutcome, AppHarness —
+                          фейковый хост и прогон `App.PostProcessAsync`)
 libs/                     собранные хостовые DLL (gitignored) — их нужно иметь до первой сборки
 .deps/                    клонированные upstream-репозитории по тегам (gitignored)
 ```
