@@ -124,27 +124,64 @@ public sealed class LocalNftIpMapTests
 
         await CreateMappingsAsync(map, ("198.18.0.0", "1.1.1.1"), ("198.18.0.1", "2.2.2.2"));
 
+        // занятый ключ освобождается одним запуском nft на адрес, затем вся аренда добавляется снова
         Assert.Equal(
             [
                 "add element ip vpn fakeip_map { 198.18.0.0 : 1.1.1.1, 198.18.0.1 : 2.2.2.2 }",
-                "delete element ip vpn fakeip_map { 198.18.0.0, 198.18.0.1 }",
+                "delete element ip vpn fakeip_map { 198.18.0.0 }",
+                "delete element ip vpn fakeip_map { 198.18.0.1 }",
                 "add element ip vpn fakeip_map { 198.18.0.0 : 1.1.1.1, 198.18.0.1 : 2.2.2.2 }",
             ],
             runner.Scripts);
     }
 
     [Fact]
+    public async Task MixedLease_PartKeysBusyPartMissing_IsMappedAfterPerKeyDelete()
+    {
+        var runner = new FakeNftRunner();
+        // типичный переход после оборота кольца: 198.18.0.0 занят другим реальным адресом,
+        // 198.18.0.1 отсутствует. Общий add отбивается целиком, удаление отсутствующего ключа
+        // тоже ошибочно, но маппинг создан быть обязан.
+        runner.Enqueue(
+            FakeNftRunner.ElementBusy,
+            new NftRunResult(0, ""),           // delete занятого 198.18.0.0
+            FakeNftRunner.NoSuchTable);        // delete отсутствующего 198.18.0.1
+
+        var map = CreateMap(runner);
+
+        await CreateMappingsAsync(map, ("198.18.0.0", "1.1.1.1"), ("198.18.0.1", "2.2.2.2"));
+
+        // ошибка одиночного delete не оборвала попытку: оба ключа удалены разными запусками,
+        // а завершающий add добавлен и создал маппинг (вызов не бросил исключение)
+        Assert.Equal(
+            [
+                "add element ip vpn fakeip_map { 198.18.0.0 : 1.1.1.1, 198.18.0.1 : 2.2.2.2 }",
+                "delete element ip vpn fakeip_map { 198.18.0.0 }",
+                "delete element ip vpn fakeip_map { 198.18.0.1 }",
+                "add element ip vpn fakeip_map { 198.18.0.0 : 1.1.1.1, 198.18.0.1 : 2.2.2.2 }",
+            ],
+            runner.Scripts);
+
+        Assert.Equal(4, runner.RunCount);
+        // отсутствующий ключ нельзя подмешивать в список к занятому: он отменил бы всю транзакцию delete
+        Assert.DoesNotContain(runner.Scripts,
+            x => x.StartsWith("delete element ip vpn fakeip_map { 198.18.0.0, ", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task FailedDeleteIsIgnoredWhenAddFinallySucceeds()
     {
         var runner = new FakeNftRunner();
-        // ключа может и не быть: ошибку удаления никто не смотрит
+        // ключа может и не быть: ошибку удаления никто не смотрит, следующий ключ всё равно удаляется
         runner.Enqueue(FakeNftRunner.ElementBusy, FakeNftRunner.NoSuchTable);
 
         var map = CreateMap(runner);
 
-        await CreateMappingsAsync(map, ("198.18.0.0", "1.1.1.1"));
+        await CreateMappingsAsync(map, ("198.18.0.0", "1.1.1.1"), ("198.18.0.1", "2.2.2.2"));
 
-        Assert.Equal(3, runner.RunCount);
+        Assert.Equal(4, runner.RunCount);
+        Assert.Equal("add element ip vpn fakeip_map { 198.18.0.0 : 1.1.1.1, 198.18.0.1 : 2.2.2.2 }",
+            runner.Scripts[^1]);
     }
 
     [Fact]
@@ -167,17 +204,23 @@ public sealed class LocalNftIpMapTests
     public async Task BothAttemptsFail_ThrowsLastErrorOfNft()
     {
         var runner = new FakeNftRunner();
-        runner.Enqueue(FakeNftRunner.ElementBusy, FakeNftRunner.NoSuchTable, new NftRunResult(1, "Operation not permitted"));
+        runner.Enqueue(
+            FakeNftRunner.ElementBusy,
+            FakeNftRunner.NoSuchTable,                              // delete 198.18.0.0
+            new NftRunResult(1, "Operation not permitted"),         // delete 198.18.0.1
+            new NftRunResult(1, "Cannot allocate memory"));         // повторный add
 
         var map = CreateMap(runner);
 
         var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            CreateMappingsAsync(map, ("198.18.0.0", "1.1.1.1")));
+            CreateMappingsAsync(map, ("198.18.0.0", "1.1.1.1"), ("198.18.0.1", "2.2.2.2")));
 
         Assert.Contains("ErrorCode: 1", exception.Message);
-        Assert.Contains("Operation not permitted", exception.Message);
+        Assert.Contains("Cannot allocate memory", exception.Message);
         Assert.Contains("Delete failed too", exception.Message);
-        Assert.Equal(3, runner.RunCount);
+        // в исключение уходит последний отказ delete: первый не оборвал освобождение ключей
+        Assert.Contains("Operation not permitted", exception.Message);
+        Assert.Equal(4, runner.RunCount);
     }
 
     [Fact]
