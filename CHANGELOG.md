@@ -4,6 +4,52 @@
 Версия намеренно продолжает нумерацию приложения в форке `DnsFakeIpServer` (`4.2.6`), чтобы DNS Server считал
 сборки из этого репозитория более новыми, чем уже установленные.
 
+## [4.5.0] - 2026-11-29
+
+### Added
+
+- Ключ `dnsApp.config` `onMappingFailure` (значение по умолчанию `killSwitch`) и его переопределение внутри
+  `configs[].onMappingFailure`: что делать, когда домен попал в `configs[].domains[]`, адрес из пула взят, но пара
+  «фейковый → реальный» не создалась. Значения: `killSwitch` — ответ заменяется на `SERVFAIL`, `passthrough` —
+  остаётся исходный ответ DNS Server, то есть клиент получает реальный адрес. Домен, не попавший ни в один
+  `configs[].domains[]`, неудачей не считается и ключа не касается.
+- `MappingFailure/MappingFailurePolicy.cs` и `MappingFailure/MappingFailurePolicyConfig.cs` — режимы и их разбор:
+  корневой ключ как значение по умолчанию, `configs[].onMappingFailure` как переопределение группы, неизвестное
+  значение роняет `InitializeAsync` с `NotSupportedException` и указанием элемента (`configs[1].onMappingFailure
+  = "..."`). `configs[]` с `disabled: true` нумеруются для сообщений об ошибках так же, как их читает сервер.
+- `MappingFailure/MappingFailureReason.cs`, `MappingFailure/MappingFailedException.cs` и
+  `MappingFailure/MappingAttempt.cs` — причины неудачи (`IIpMap` не принял пары, хранилище маппингов не приняло
+  созданную пару, пул диапазона отдал ноль адресов), внутренняя обёртка отказа и результат
+  `GetFakeAddressesAsync`: подмена либо удалась и есть адреса, либо известна причина.
+- `MappingFailure/ServerFailureResponse.cs` — `SERVFAIL` (`RCODE = 2`) конструктором `DnsDatagram`: сохраняются
+  `ID`, `OPCODE`, `QUESTION`, флаги и OPT-запись исходного ответа, ANSWER/AUTHORITY/ADDITIONAL пустые.
+- `MappingFailure/MappingFailureReporter.cs` — журнал неудач маппинга с защитой от спама: первая неудача группы
+  пишется сразу, дальше не чаще одной строки в минуту на пару «диапазон + причина» либо когда накопилось 50
+  подавленных; в строке указывается, сколько неудач подавлено. Ключ — группа и причина, не домен. Ключ `logging`
+  на эти строки не влияет: `passthrough` не имеет права быть безмолвным. Счётчик всех неудач —
+  `ReportedFailures`.
+- `RangeConfig.OnMappingFailure` — режим конкретной группы конфига.
+- Тесты: `tests/FakeIpDnsApp.Tests/MappingFailure/` — 15 тестов на поведение через фейковый хост (дефолтный
+  `killSwitch` отвечает `SERVFAIL`, `passthrough` отвечает реальным адресом и пишет в журнал,
+  переопределение `configs[].onMappingFailure` поверх корневого, отказ `InitializeAsync` на неизвестном значении,
+  переполнение хранилища маппингов (`maxEntries: 1`) в обоих режимах, `reuseMappings: false`, IPv6, домен вне
+  `domains[]` не считается неудачей, одна строка журнала на повторяющуюся неудачу, восстановление бэкенда),
+  6 тестов на защиту от спама в `MappingFailureReporter` (на `TestTimeProvider`, без сна) и 5 тестов на форму
+  `SERVFAIL`-ответа. Всего — 386 тестов.
+
+### Changed
+
+- Сбой `IIpMap` больше не выбрасывает исключение из `App.PostProcessAsync`: по умолчанию ответ заменяется на
+  `SERVFAIL`. Прежде исключение доходило до DNS Server, а тот перехватывал его и отправлял клиенту прежний ответ
+  — то есть реальный адрес, чего `killSwitch` и должен не допускать.
+- `GetFakeAddressesAsync` возвращает `MappingAttempt<TUint>` (адреса плюс причина неудачи) вместо массива адресов.
+- Адреса неудавшейся аренды возвращаются в пул (`allocator.TryReturn`) и при `killSwitch`, и при `passthrough`;
+  не возвращаются только когда маппинг в `nft` уже создан, а хранилище его не запомнило (`MappingStoreFull`) —
+  эти адреса уже участвуют в маппинге.
+- Поставляемый `dnsApp.config` содержит `"onMappingFailure": "killSwitch"`.
+- `tests/FakeIpDnsApp.Tests/PostProcessing/IpMapFailureTests.cs` проверяет отказ как `SERVFAIL`-ответ, а не как
+  исключение; возврат адресов в пул после сбоя и после серии сбоев проверяются теми же тестами.
+
 ## [4.4.0] - 2026-11-29
 
 ### Added

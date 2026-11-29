@@ -29,12 +29,13 @@
 | Сравнение хранилища маппингов с `ConcurrentDictionary` | `dotnet run -c Release benchmarks\FakeIpDnsApp.Benchmarks` (BenchmarkDotNet), `... -- --memory` — байт на запись |
 | Собираться против установленного сервера | `dotnet build -p:LibDir="C:\Program Files\DnsServerApp"` |
 
-Тесты **есть** (`dotnet test FakeIpDnsApp.sln -c Release`, проект `tests/FakeIpDnsApp.Tests`, xunit): 360 тестов —
+Тесты **есть** (`dotnet test FakeIpDnsApp.sln -c Release`, проект `tests/FakeIpDnsApp.Tests`, xunit): 386 тестов —
 173 на кольцо аллокатора, `IpLease`, фабрики аллокаторов и `IPAddressRange`, 119 post-processing самого `App`
 (сопоставление домена, подмена A/AAAA/CNAME, кэш фейковых адресов, TTL, разбор конфига, сбой бэкенда, ключи
 хранилища маппинга), 53 на хранилище маппингов (`Ipv4MappingStore`, `Ipv6MappingStore`, `MappingCapacityPlanner`,
-16 потоков) и 15 тестов на `LocalNftIpMap` (какой скрипт `nft` собирается и сколько запусков процесса уходит
-на одну аренду).
+16 потоков), 15 тестов на `LocalNftIpMap` (какой скрипт `nft` собирается и сколько запусков процесса уходит
+на одну аренду) и 26 на неудачу маппинга (`MappingFailure/`: режимы `killSwitch`/`passthrough` через фейковый
+хост, защита журнала от спама, форма `SERVFAIL`-ответа).
 Тесты `App` гоняют реальный `App.PostProcessAsync` через фейковый `IDnsServer`/`IDnsCache`/`IIpMap` (`Support/`), а сам
 тестовый csproj ссылается на хостовые DLL **копируемыми** ссылками — `dotnet test` требует заполненного `libs\`
 (`.\build\get-libs.ps1`). Хостовые сборки при этом попадают только в `tests\...\bin\`, а `package.ps1` публикует
@@ -64,6 +65,9 @@ src/FakeIpDnsApp/
   Mapping/                BaseMappingStore (открытая адресация, линейный пробинг, 32 шарды, seqlock-чтение),
                           Ipv4MappingStore (uint), Ipv6MappingStore (UInt128), MappingCapacityPlanner +
                           MappingStoreSizing / MappingMemoryPlan / RangeCapacityRequest (ёмкость и байты)
+  MappingFailure/         MappingFailurePolicy + MappingFailurePolicyConfig (ключ onMappingFailure),
+                          MappingFailureReason / MappingFailedException / MappingAttempt (почему не вышло),
+                          ServerFailureResponse (SERVFAIL-ответ), MappingFailureReporter (журнал с лимитом частоты)
   Extensions/             DomainExtensions, EnumerableExtensions, IpAddressExtensions,
                           DnsDatagramExtensions (extension-участники C# 14)
   Services/               IIpMap, LocalNftIpMap (nft CLI), INftRunner/NftRunner/NftRunResult (запуск
@@ -72,6 +76,9 @@ tests/FakeIpDnsApp.Tests/ xunit-тесты: IPAddressRangeTests.cs, Allocators/ 
                           фабрики, многопоточность), PostProcessing/ (App: домены, подмена A/AAAA/CNAME, кэш,
                           TTL, конфиг, сбой IIpMap, ключи хранилища маппинга), Mapping/ (хранилище: попадание,
                           промах, истечение, переполнение шарды, TryTakeExpiredAddress, план ёмкости, 16 потоков),
+                          MappingFailure/ (killSwitch → SERVFAIL, passthrough → реальный адрес,
+                          переопределение на уровне диапазона, переполнение хранилища, лимит частоты журнала,
+                          форма SERVFAIL-ответа),
                           Nft/ (LocalNftIpMap: скрипты nft, занятый ключ map,
                           число запусков), Support/ (TestRanges, TestConfigs, DnsMessages, DnsServerMessages,
                           FakeDnsServer, FakeDnsCache, FakeIpMap, FakeNftRunner, FakeLogger, MapAttempt,
@@ -105,9 +112,14 @@ detached checkout на теге и при смене версии переклю
    затем поиск фейкового адреса по реальному адресу ответа в хранилище (`reuseMappings: true`): попадание ничего
    не арендует и не дёргает `nft`. На промах — выдача аренды из аллокатора → `IIpMap.CreateMappingsAsync`
    (одна команда `add element` на всю аренду) → запись пар в хранилище → новый `DnsDatagram`
-   с `TTL = min(TTL, maxTtl)`. Если аллокатор отдал меньше адресов, чем доменов, ответ урезается до выданного.
-3. Если маппинг не создался — `allocator.TryReturn(lease)` и повторное `throw`: адреса возвращаются в пул,
-   только если кольцо пула всё ещё стоит на конце этой аренды.
+   с `TTL = min(TTL, maxTtl)`. Если аллокатор отдал меньше адресов, чем доменов, ответ урезается до выданного —
+   это не неудача маппинга.
+3. Если маппинг не создался (`nft` отказал, хранилище не приняло пару, пул отдал ноль адресов) —
+   `allocator.TryReturn(lease)` (кроме случая, когда пары уже ушли в `nft`, а хранилище их не запомнило), а дальше
+   работает `onMappingFailure` группы: `killSwitch` (по умолчанию) — `ServerFailureResponse.Create(response)`, то
+   есть `SERVFAIL`; `passthrough` — исходный `response`, то есть реальный адрес. Исключения наружу не выходит
+   ни при каком режиме, о неудаче пишется в журнал (`MappingFailureReporter`, не чаще строки в минуту на группу и
+   причину).
 4. `Dispose()` обязан освободить `IpMap` (у `LocalNftIpMap` освобождать нечего, но контракт `IDnsApplication`
    это требует).
 
@@ -158,6 +170,13 @@ detached checkout на теге и при смене версии переклю
     (`TryTakeExpiredAddress`) выключен по умолчанию (`returnExpiredAddresses: false`) и требует
     `maxTtl <= mappingTimeout`: запись из `nft`-map живёт неопределённо, и вернуть её адрес — значит выдать
     адрес, который всё ещё маппится на старый реальный адрес.
+11. **Неудача маппинга выражается ответом, а не исключением.** Из `App.PostProcessAsync` исключение наружу не
+    уходит ни при каком режиме: DNS Server перехватывает исключение пост-процессора и оставляет прежний ответ —
+    то есть реальный адрес (DnsServer.`PostProcessQueryAsync`), чего `killSwitch` как раз и должен не допускать.
+    Отказ — значение возврата: `killSwitch` → `ServerFailureResponse.Create(response)` (`RCODE = 2` с сохранением
+    `ID`, `OPCODE`, `QUESTION`, флагов и OPT), `passthrough` → исходный `response`. `MappingFailedException`
+    живёт только между `AllocateAndMapIpAddress` и `GetFakeAddressesAsync`. Проверка —
+    `tests/FakeIpDnsApp.Tests/MappingFailure/` и `PostProcessing/IpMapFailureTests.cs`.
 
 ## Конвенции кода
 
@@ -203,6 +222,12 @@ detached checkout на теге и при смене версии переклю
   собственного `/110` из своего `/48` — раздел «Какой брать диапазон» в README).
 - `logging` (значение по умолчанию в `App.cs` — `false`) включает логирование `nft`-действий через
   `IDnsServer.WriteLog`: строка на вызов `CreateMappingsAsync` и строка на освобождение занятого ключа.
+- `onMappingFailure` (`killSwitch`) читается из корня как значение по умолчанию и переопределяется в
+  `configs[].onMappingFailure`; неизвестное значение роняет `InitializeAsync` с `NotSupportedException` и указанием
+  элемента (`configs[1].onMappingFailure = "..."`). Неудачей маппинга считаются отказ `IIpMap`, переполнение
+  хранилища маппингов и пустая аренда; «домен не найден ни в одном `domains[]`» — не неудача, такой ответ
+  проходит без подмены и ключа не касается. Строки о неудачах пишет `MappingFailureReporter` **независимо от
+  `logging`** (с лимитом частоты), а строки о `nft`-действиях — только при `logging: true`.
 
 ## Известные расхождения и долги
 
@@ -238,6 +263,11 @@ detached checkout на теге и при смене версии переклю
   (`DefaultShardCount`, `MaxShardCount`, `MaxLoadPercent`, `MinimumEntries`, `Size`, `Plan`), значения по
   умолчанию ключей — в `App.InitializeAsync`. Проверить, что совпадают `tests/FakeIpDnsApp.Tests/Mapping/` и
   `PostProcessing/MappingStoreConfigTests.cs`.
+- **Поменять поведение при неудаче маппинга**: режимы и разбор ключа — `MappingFailure/MappingFailurePolicyConfig.cs`,
+  применение к запросу — `App.HandleMappingFailure`, форма отказа — `MappingFailure/ServerFailureResponse.cs`,
+  журнал — `MappingFailure/MappingFailureReporter.cs`. Менять `throw` в `AllocateAndMapIpAddress` на «вернуть
+  ответ» нельзя (инвариант 11). Проверить должны `tests/FakeIpDnsApp.Tests/MappingFailure/` и
+  `PostProcessing/IpMapFailureTests.cs`.
 - **Замерить память и скорость хранилища**: `dotnet run -c Release benchmarks\FakeIpDnsApp.Benchmarks -- --memory`
   (байт на запись против `ConcurrentDictionary`) и `dotnet run -c Release benchmarks\FakeIpDnsApp.Benchmarks`
   (BenchmarkDotNet). Числа фиксируются в README, раздел «Хранилище маппингов и память».
