@@ -27,6 +27,7 @@
 | Тесты аллокаторов, диапазонов, post-processing и nft-маппинга | `dotnet test FakeIpDnsApp.sln -c Release` |
 | Архив для установки | `.\build\package.ps1` (`-SkipBuild`, `-Version 4.2.9`) |
 | Собираться против установленного сервера | `dotnet build -p:LibDir="C:\Program Files\DnsServerApp"` |
+| Проверить расстановку таблиц/карт `nft` (Linux, только чтение) | `sudo bash scripts/nft-family-check.sh vpn fakeip_map fakeip6_map` |
 
 Тесты **есть** (`dotnet test FakeIpDnsApp.sln -c Release`, проект `tests/FakeIpDnsApp.Tests`, xunit): 173 теста на
 кольцо аллокатора, `IpLease`, фабрики аллокаторов и `IPAddressRange`, 103 теста post-processing самого `App`
@@ -51,6 +52,7 @@ versions.json             пины тегов upstream (dnsServerTag, technitium
 FakeIpDnsApp.sln          основной csproj, тестовый проект и solution folder Scripts
 build/get-libs.ps1        клонирует теги в .deps/, собирает их, кладёт DLL в libs/
 build/package.ps1         dotnet publish -> dist/FakeIpDnsApp-<version>.zip (плоский)
+scripts/nft-family-check.sh диагностика сервера: nft list + dry-run `nft -c` (только чтение, правила не меняет)
 src/FakeIpDnsApp/
   App.cs                  IDnsApplication + IDnsPostProcessor: разбор конфига и вся логика подмены
   dnsApp.config           поставляемый конфиг (копируется в вывод, попадает в архив)
@@ -60,8 +62,8 @@ src/FakeIpDnsApp/
   Allocators/             BaseIpAllocator, Ipv4/Ipv6Allocator (+Factory), IpLease, IpAddressMath
   Extensions/             DomainExtensions, EnumerableExtensions, IpAddressExtensions,
                           DnsDatagramExtensions (extension-участники C# 14)
-  Services/               IIpMap, LocalNftIpMap (nft CLI), INftRunner/NftRunner/NftRunResult (запуск
-                          `nft --file -`), ILogger, DnsServerLogger, NullLogger
+  Services/               IIpMap, LocalNftIpMap (nft CLI, скрипты семейств `ip`/`ip6`), INftRunner/NftRunner/NftRunResult
+                          (запуск `nft --file -`), ILogger, DnsServerLogger, NullLogger
 tests/FakeIpDnsApp.Tests/ xunit-тесты: IPAddressRangeTests.cs, Allocators/ (кольцо, TryReturn, IpLease,
                           фабрики, многопоточность), PostProcessing/ (App: домены, подмена A/AAAA/CNAME, кэш,
                           TTL, конфиг, сбой IIpMap), Nft/ (LocalNftIpMap: скрипты nft, занятый ключ map,
@@ -119,14 +121,19 @@ detached checkout на теге и при смене версии переклю
    `Allocate_IssuedAddressesFollowRingOrder_WithoutSkipsOrRepeats`. Диапазон крупнее
    `BaseIpAllocator.MaxRangeSize` (`int.MaxValue` адресов) конструктор отвергает — это держит количество адресов
    аренды внутри `int`.
-7. **`nft`-таблицу и maps создаёт оператор, и маппинг — одна команда на аренду.** Приложение делает только
+7. **`nft`-таблицы и maps создаёт оператор, и маппинг — одна команда на аренду.** Приложение делает только
    `add element` / `delete element` скриптом на stdin `nft --file -`: сначала `add` всеми парами аренды
-   (`add element ip vpn fakeip_map { a : b, ... }`), и только если ключ уже занят другим значением
+   одного семейства (`add element ip vpn fakeip_map { a : b, ... }` на подмену A,
+   `add element ip6 vpn fakeip6_map { ... }` на подмену AAAA), и только если ключ уже занят другим значением
    (`File exists`) — второй запуск с `delete element` плюс тот же `add`. Не возвращать поштучный
    `delete element` на каждый адрес (это было `N+1` процессов на аренду) и не склеивать `delete`+`add` в один
    батч: `delete` отсутствующего ключа отменил бы весь батч. Проверка — `tests/FakeIpDnsApp.Tests/Nft/`.
-   Имена берутся из конфига (`table inet <ipv4TableName>`, map `<ipv4MapName>`); само создание таблиц сюда не
-   добавлять. Параметр `ttl` в `LocalNftIpMap` не используется — время жизни записи в `nft` здесь не задаётся.
+   Имена берутся из конфига, семейства зафиксированы per-family: IPv4 — таблица `ip <ipv4TableName>` +
+   map `<ipv4MapName>`, IPv6 — таблица `ip6 <ipv6TableName>` + map `<ipv6MapName>` (`GetTarget` в
+   `Services/LocalNftIpMap.cs`). `inet` в скриптах быть не должно и ключа семейства таблицы не заводим:
+   оператор обязан иметь `table ip <name>` и `table ip6 <name>` (проверка — `scripts/nft-family-check.sh`).
+   Само создание таблиц и карт в скрипты приложения не добавлять. Параметр `ttl` в `LocalNftIpMap` не
+   используется — время жизни записи в `nft` (в том числе `flags timeout` на карте) здесь не задаётся.
 8. **Контракт пост-процессора**: `null` = дропнуть запрос, исходный `response` = не подменять. Возврат
    «уже фейкового» ответа (ветки cache-path) обязателен, иначе повторные запросы будут резать уже выданные адреса.
 9. **Маппинг делает только локальный `nft`.** `IIpMap` реализует один класс; `grpcAgentAddress` в конфиге обязан
@@ -174,9 +181,16 @@ detached checkout на теге и при смене версии переклю
 
 - `domains: []` — см. выше (README ↔ `App.cs`).
 - `ttl` не применяется в `LocalNftIpMap`.
-- Команды `nft` в `LocalNftIpMap` строятся с семействами `ip`/`ip6`, а README и инвариант 7 описывают таблицы как
-  `table inet <name>`. Для inet-таблицы команды должны быть вида `inet <table> <map>`. Расхождение не проверено на
-  сервере: прежде чем менять семейство в скриптах, сверьте его с фактическими таблицами (`nft list tables`).
+- **Семейства `nft` — ловушка расстановки, а не расхождение кода и документов:** код и документы сходятся на
+  per-family (`table ip <name>` + `table ip6 <name>`, скрипты `ip`/`ip6`), `inet`-таблицу приложение писать не
+  умеет. Проверено на роутере хозяина: есть `table ip vpn` и `table ip6 vpn` с картами `ip vpn fakeip_map`
+  (`type ipv4_addr : ipv4_addr`, `flags timeout`) и `ip6 vpn fakeip6_map` (`type ipv6_addr : ipv6_addr`,
+  `flags timeout`), `inet`-таблицы нет. Проверено на nftables 1.0.2: `add element ip <name> <map>` против таблицы,
+  созданной как `table inet <name>`, элемент не добавляет, `nft` печатает ошибку, но при запуске через
+  `nft --file -` завершается кодом 0 — а `NftRunner`/`LocalNftIpMap` судят об успехе по коду возврата, то есть
+  маппинг был бы «создан» при пустой карте. Отсюда: команды одного семейства против таблицы другого семейства не
+  работают, и такой провал в обработку ошибок не попадает. Прежде чем менять что-то, связанное с семействами,
+  сверяйте фактическую расстановку (`scripts/nft-family-check.sh` или `nft list tables`), а не текст команд.
 - Ошибку удаления `LocalNftIpMap` не проверяет: удалить ключ, которого нет — штатная ситуация (stderr при этом
   вычитывается, чтобы не вешать процесс `nft`). Если падает и `delete`, и последующий `add`, в исключение попадают
   обе ошибки.
@@ -196,6 +210,8 @@ detached checkout на теге и при смене версии переклю
 - **Поменять команду `nft`**: генерация скриптов — `GetAddScript`/`GetDeleteScript`/`GetTarget` в
   `Services/LocalNftIpMap.cs`, запуск процесса — `Services/NftRunner.cs`. После правки должны остаться зелёными
   тесты `tests/FakeIpDnsApp.Tests/Nft/LocalNftIpMapTests.cs` (они сравнивают текст скрипта и число запусков).
+  Расстановку таблиц и карт на сервере перед этим смотрите в `scripts/nft-family-check.sh` (см. «Известные
+  расхождения и долги»).
 
 ## Чего не делать
 

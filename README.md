@@ -16,6 +16,9 @@ DNS-приложение (DNS App) для [Technitium DNS Server](https://techni
 - Linux, `nft` в `PATH`, процесс DNS-сервера с правами на изменение правил (`root` или `CAP_NET_ADMIN`).
   Маппинг делает только локальный `nft`, поэтому на Windows приложение не работает: gRPC-агент удалён из кода
   в 4.3.0 и второго способа отдать пару *фейковый → реальный* нет.
+- В `nft` уже созданы таблицы **двух семейств** — `table ip <ipv4TableName>` и `table ip6 <ipv6TableName>` — с
+  картами `fakeip_map` и `fakeip6_map`: приложение их не создаёт, оно добавляет и удаляет элементы
+  (подробно — «Какие таблицы и карты должны быть в nft»).
 
 ## Сборка
 
@@ -113,8 +116,8 @@ DNS Server, на которую вы ставите приложение.
 | `configs[].ipV4Range`, `ipV6Range` | — | CIDR (`198.18.0.0/15`) или диапазон (`198.18.0.0-198.19.255.255`). Не крупнее `int.MaxValue` адресов: крупнейший CIDR — `/2` для IPv4 и `/98` для IPv6. |
 | `configs[].maxIpv4AddressesPerDomain`, `maxIpv6AddressesPerDomain` | `1` | Сколько фейковых адресов выдать на один домен. |
 | `configs[].domains[]` | `[]` | Домены этого диапазона; `[]` — все домены, не описанные в других диапазонах. |
-| `ipv4TableName`, `ipv6TableName` | `vpn` | Имена `nft`-таблиц (`table inet <name>`). |
-| `ipv4MapName`, `ipv6MapName` | `fakeip_map`, `fakeip6_map` | Имена `nft`-map внутри этих таблиц. |
+| `ipv4TableName`, `ipv6TableName` | `vpn` | Имена `nft`-таблиц, каждая в своём семействе: `table ip <ipv4TableName>` для A-ответов и `table ip6 <ipv6TableName>` для AAAA. Имена в семействах независимы, поэтому оба ключа по умолчанию — `vpn`: это две разные таблицы, `ip vpn` и `ip6 vpn`. |
+| `ipv4MapName`, `ipv6MapName` | `fakeip_map`, `fakeip6_map` | Имена `nft`-map: `fakeip_map` внутри `table ip <ipv4TableName>`, `fakeip6_map` внутри `table ip6 <ipv6TableName>`. |
 | `maxTtl` | `3600` | Ограничение TTL в ответе. В `nft`-map время жизни записи приложением не задаётся. |
 | `ignoreCase` | `true` | Регистронезависимый поиск домена в диапазонах. |
 | `logging` | `false` | Писать в журнал DNS Server строки о маппинге: добавление пары и освобождение занятого ключа map. |
@@ -122,6 +125,55 @@ DNS Server, на которую вы ставите приложение.
 Ключ `grpcAgentAddress` из конфигов 4.2.x больше не поддерживается: `InitializeAsync` на него падает с
 `NotSupportedException`. Маппинг делает только локальный `nft`, поэтому этот ключ нужно из `dnsApp.config`
 убрать.
+
+### Какие таблицы и карты должны быть в nft
+
+Приложение работает с **двумя таблицами в разных семействах** — ровно так, как это делает
+`Services/LocalNftIpMap.cs` (`GetTarget`). `inet` в командах приложения нет ни в одной версии.
+
+| Подмена | Семейство | Таблица и карта | Команда, которую приложение отправляет в `nft` |
+| --- | --- | --- | --- |
+| A | `ip` | `table ip vpn` + map `fakeip_map` | `add element ip vpn fakeip_map { 198.18.0.1 : 10.0.0.1, 198.18.0.2 : 10.0.0.2 }` |
+| AAAA | `ip6` | `table ip6 vpn` + map `fakeip6_map` | `add element ip6 vpn fakeip6_map { fc00::1 : 2001:db8::1 }` |
+
+Освобождение уже занятого ключа карты — те же семейства: `delete element ip vpn fakeip_map { 198.18.0.1 }` и
+`delete element ip6 vpn fakeip6_map { fc00::1 }`.
+
+Таблицы и карты создаёт оператор — приложение только добавляет и удаляет элементы. Карта в `nft` хранит пару
+`fake → real`: ключ — выданный фейковый адрес, значение — реальный адрес из ответа DNS. Пример расстановки для
+значений по умолчанию из `dnsApp.config`:
+
+```bash
+nft add table ip vpn
+nft add table ip6 vpn
+nft add map ip  vpn { fakeip_map:  { type ipv4_addr : ipv4_addr; flags timeout; } }
+nft add map ip6 vpn { fakeip6_map: { type ipv6_addr : ipv6_addr; flags timeout; } }
+```
+
+`flags timeout` — время жизни записи на стороне оператора: приложение его не задаёт и `maxTtl` в `nft` не
+переносит.
+
+Семейство в команде обязано совпадать с семейством таблицы. `add element inet vpn ...` против таблиц, созданных
+как `ip`/`ip6`, отбивается с «No such file or directory; did you mean table "vpn" in family ip?», а
+`add element ip vpn ...` против `table inet vpn` элемент не добавляет вообще. Проверяйте расстановку до установки
+приложения диагностическим скриптом — он только читает (`nft list` плюс dry-run `nft -c --file -`), правил не
+меняет:
+
+```bash
+sudo bash scripts/nft-family-check.sh vpn fakeip_map fakeip6_map
+```
+
+Вывод читается по строкам `OK`/`FAIL` в блоке «app command text checked against these tables» и по строкам
+`EXISTS`/`absent` в блоках про таблицы и карты:
+
+- `ip OK` + `ip6 OK` + `inet FAIL` — таблицы per-family, ровно то, с чем приложение работает.
+- `inet OK` + `ip FAIL` + `ip6 FAIL` — таблица одна и она в `inet`: ни одна команда приложения в неё не попадёт,
+  маппинга не будет.
+- `no table named vpn` / `absent` — таблицы или карты не созданы вовсе: создайте их, как в примере выше.
+
+Провал против таблицы чужого семейства коварен: `nft` печатает ошибку, но запущенный через `nft --file -` может
+завершиться кодом 0 — а приложение судит об успехе по коду возврата, поэтому сочло бы такой маппинг созданным при
+пустой карте. Подробности — в «Известных расхождениях и долгах» в `AGENTS.md`.
 
 ### Какой брать диапазон
 
@@ -149,11 +201,14 @@ IPv4 стоит брать из зарезервированного прост�
 - `App.cs` — точка входа: реализует `IDnsApplication` и `IDnsPostProcessor`.
 - `Allocators/` — выдача адресов из диапазона и возврат их по TTL.
 - `Services/LocalNftIpMap.cs` — маппинг через `nft` CLI: один вызов `CreateMappingsAsync` собирает
-  `add element` со всеми парами leases, а если фейковый адрес уже занят другим реальным адресом —
-  освобождает его `delete element` и добавляет заново.
+  `add element` со всеми парами leases одного семейства (`add element ip vpn fakeip_map { ... }` на подмену A,
+  `add element ip6 vpn fakeip6_map { ... }` на подмену AAAA), а если фейковый адрес уже занят другим реальным
+  адресом — освобождает его `delete element` и добавляет заново.
 - `Services/NftRunner.cs` — запуск `nft --file -`: скрипт уходит на stdin, поэтому сколько бы команд в нём
   ни было, это один процесс и одна транзакция ядра (`INftRunner` выделена, чтобы это можно было тестировать).
 - `Extensions/`, `IPAddressRange.cs`, `RangeConfig.cs` — разбор диапазонов и работа с доменами.
+- `scripts/nft-family-check.sh` — диагностика расстановки таблиц и карт на сервере: `nft list` плюс dry-run
+  `nft -c`, только чтение (запуск и как читать вывод — в разделе «Какие таблицы и карты должны быть в nft»).
 
 ## Лицензия
 
