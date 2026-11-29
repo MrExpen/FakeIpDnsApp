@@ -171,7 +171,10 @@ public sealed class CacheTests
     [Fact]
     public async Task CacheDisabled_FakeResponseIsNotCachedAndNextQueryTakesNextAddress()
     {
-        using var harness = await AppHarness.CreateAsync(TestConfigs.Ipv4(cache: false));
+        // reuseMappings выключен намеренно: тест про то, что приложение не кэширует ответ в DNS-кэш, а
+        // не про повторное использование маппинга. С хранилищем маппингов второй запрос того же
+        // реального адреса получил бы свой же фейковый адрес, см. MappingReuseTests.
+        using var harness = await AppHarness.CreateAsync(TestConfigs.Ipv4(cache: false, reuseMappings: false));
 
         harness.SetUpstreamIpv4("example.com", "93.184.216.34");
 
@@ -186,7 +189,8 @@ public sealed class CacheTests
     [Fact]
     public async Task WhenServerCacheDropsAnswer_RingGivesTheNextAddress()
     {
-        using var harness = await AppHarness.CreateAsync(TestConfigs.Ipv4());
+        // тот же смысл, что у CacheDisabled_...: без хранилища маппингов ответ кольца следующий
+        using var harness = await AppHarness.CreateAsync(TestConfigs.Ipv4(reuseMappings: false));
 
         harness.SetUpstreamIpv4("example.com", "93.184.216.34");
 

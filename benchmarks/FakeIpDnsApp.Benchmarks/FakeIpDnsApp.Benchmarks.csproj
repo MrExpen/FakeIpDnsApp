@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+    <!--
+        Сравнение хранилища маппингов с ConcurrentDictionary: скорость поиска и байт на запись.
+        Сборка не входит в архив приложения: build/package.ps1 публикует только src/FakeIpDnsApp.
+        TargetFramework и LangVersion берутся из Directory.Build.props.
+    -->
+    <PropertyGroup>
+        <OutputType>Exe</OutputType>
+        <AssemblyName>FakeIpDnsApp.Benchmarks</AssemblyName>
+        <RootNamespace>FakeIpDnsApp.Benchmarks</RootNamespace>
+        <IsPackable>false</IsPackable>
+    </PropertyGroup>
+
+    <ItemGroup>
+        <ProjectReference Include="..\..\src\FakeIpDnsApp\FakeIpDnsApp.csproj" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <PackageReference Include="BenchmarkDotNet" Version="0.14.0" />
+    </ItemGroup>
+
+</Project>

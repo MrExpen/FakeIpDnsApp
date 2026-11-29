@@ -22,10 +22,25 @@ public static class TestConfigs
         string ipv4Range = Ipv4Range,
         int maxIpv4AddressesPerDomain = 1,
         uint maxTtl = 3600,
-        bool cache = true)
+        bool cache = true,
+        bool? reuseMappings = null,
+        int? maxEntries = null,
+        uint? mappingTimeout = null,
+        bool? returnExpiredAddresses = null,
+        uint? gcInterval = null,
+        uint? returnSafetyMargin = null,
+        long? mappingMemoryLimitBytes = null,
+        string? onMappingFailure = null)
     {
-        return Config(Range(domainsJson, ipv4Range: ipv4Range, maxIpv4AddressesPerDomain: maxIpv4AddressesPerDomain),
-            maxTtl, cache);
+        return Config(Range(domainsJson, ipv4Range: ipv4Range, maxIpv4AddressesPerDomain: maxIpv4AddressesPerDomain, onMappingFailure: onMappingFailure),
+            maxTtl, cache,
+            reuseMappings: reuseMappings,
+            maxEntries: maxEntries,
+            mappingTimeout: mappingTimeout,
+            returnExpiredAddresses: returnExpiredAddresses,
+            gcInterval: gcInterval,
+            returnSafetyMargin: returnSafetyMargin,
+            mappingMemoryLimitBytes: mappingMemoryLimitBytes);
     }
 
     /// <summary>Конфиг с одним IPv6-диапазоном.</summary>
@@ -34,10 +49,25 @@ public static class TestConfigs
         string ipv6Range = Ipv6Range,
         int maxIpv6AddressesPerDomain = 1,
         uint maxTtl = 3600,
-        bool cache = true)
+        bool cache = true,
+        bool? reuseMappings = null,
+        int? maxEntries = null,
+        uint? mappingTimeout = null,
+        bool? returnExpiredAddresses = null,
+        uint? gcInterval = null,
+        uint? returnSafetyMargin = null,
+        long? mappingMemoryLimitBytes = null,
+        string? onMappingFailure = null)
     {
-        return Config(Range(domainsJson, ipv4Range: null, ipv6Range: ipv6Range, maxIpv6AddressesPerDomain: maxIpv6AddressesPerDomain),
-            maxTtl, cache);
+        return Config(Range(domainsJson, ipv4Range: null, ipv6Range: ipv6Range, maxIpv6AddressesPerDomain: maxIpv6AddressesPerDomain, onMappingFailure: onMappingFailure),
+            maxTtl, cache,
+            reuseMappings: reuseMappings,
+            maxEntries: maxEntries,
+            mappingTimeout: mappingTimeout,
+            returnExpiredAddresses: returnExpiredAddresses,
+            gcInterval: gcInterval,
+            returnSafetyMargin: returnSafetyMargin,
+            mappingMemoryLimitBytes: mappingMemoryLimitBytes);
     }
 
     /// <summary>Конфиг, где у диапазона есть и IPv4, и IPv6 пулы.</summary>
@@ -48,10 +78,24 @@ public static class TestConfigs
         int maxIpv4AddressesPerDomain = 1,
         int maxIpv6AddressesPerDomain = 1,
         uint maxTtl = 3600,
-        bool cache = true)
+        bool cache = true,
+        bool? reuseMappings = null,
+        int? maxEntries = null,
+        uint? mappingTimeout = null,
+        bool? returnExpiredAddresses = null,
+        uint? gcInterval = null,
+        uint? returnSafetyMargin = null,
+        long? mappingMemoryLimitBytes = null)
     {
         return Config(Range(domainsJson, ipv4Range, ipv6Range, maxIpv4AddressesPerDomain, maxIpv6AddressesPerDomain),
-            maxTtl, cache);
+            maxTtl, cache,
+            reuseMappings: reuseMappings,
+            maxEntries: maxEntries,
+            mappingTimeout: mappingTimeout,
+            returnExpiredAddresses: returnExpiredAddresses,
+            gcInterval: gcInterval,
+            returnSafetyMargin: returnSafetyMargin,
+            mappingMemoryLimitBytes: mappingMemoryLimitBytes);
     }
 
     /// <summary>Один элемент configs[]: домены, пулы адресов и лимиты адресов на домен.</summary>
@@ -61,7 +105,8 @@ public static class TestConfigs
         string? ipv6Range = null,
         int maxIpv4AddressesPerDomain = 1,
         int maxIpv6AddressesPerDomain = 1,
-        bool disabled = false)
+        bool disabled = false,
+        string? onMappingFailure = null)
     {
         var keys = new List<string>
         {
@@ -69,6 +114,11 @@ public static class TestConfigs
             $"\"maxIpv4AddressesPerDomain\": {maxIpv4AddressesPerDomain}",
             $"\"maxIpv6AddressesPerDomain\": {maxIpv6AddressesPerDomain}"
         };
+
+        if (onMappingFailure is not null)
+        {
+            keys.Add($"\"onMappingFailure\": \"{onMappingFailure}\"");
+        }
 
         if (ipv4Range is not null)
         {
@@ -91,6 +141,7 @@ public static class TestConfigs
     /// <summary>
     /// Готовый dnsApp.config: корневые ключи плюс список элементов configs[].
     /// maxTtl = null пишет конфиг без этого ключа - проверяет значение по умолчанию самого App.
+    /// Остальные nullable-параметры того же рода: null пишет конфиг без ключа, App берёт своё значение по умолчанию.
     /// </summary>
     public static string Config(
         string configsJson,
@@ -98,7 +149,15 @@ public static class TestConfigs
         bool cache = true,
         bool disabled = false,
         bool ignoreCase = true,
-        string? grpcAgentAddress = null)
+        string? grpcAgentAddress = null,
+        bool? reuseMappings = null,
+        int? maxEntries = null,
+        uint? mappingTimeout = null,
+        bool? returnExpiredAddresses = null,
+        uint? gcInterval = null,
+        uint? returnSafetyMargin = null,
+        long? mappingMemoryLimitBytes = null,
+        string? onMappingFailure = null)
     {
         var keys = new List<string>
         {
@@ -110,6 +169,46 @@ public static class TestConfigs
         if (maxTtl is not null)
         {
             keys.Add($"\"maxTtl\": {maxTtl.Value}");
+        }
+
+        if (reuseMappings is not null)
+        {
+            keys.Add($"\"reuseMappings\": {(reuseMappings.Value ? "true" : "false")}");
+        }
+
+        if (maxEntries is not null)
+        {
+            keys.Add($"\"maxEntries\": {maxEntries.Value}");
+        }
+
+        if (mappingTimeout is not null)
+        {
+            keys.Add($"\"mappingTimeout\": {mappingTimeout.Value}");
+        }
+
+        if (returnExpiredAddresses is not null)
+        {
+            keys.Add($"\"returnExpiredAddresses\": {(returnExpiredAddresses.Value ? "true" : "false")}");
+        }
+
+        if (gcInterval is not null)
+        {
+            keys.Add($"\"gcInterval\": {gcInterval.Value}");
+        }
+
+        if (returnSafetyMargin is not null)
+        {
+            keys.Add($"\"returnSafetyMargin\": {returnSafetyMargin.Value}");
+        }
+
+        if (mappingMemoryLimitBytes is not null)
+        {
+            keys.Add($"\"mappingMemoryLimitBytes\": {mappingMemoryLimitBytes.Value}");
+        }
+
+        if (onMappingFailure is not null)
+        {
+            keys.Add($"\"onMappingFailure\": \"{onMappingFailure}\"");
         }
 
         keys.Add($"\"configs\": [{configsJson}]");

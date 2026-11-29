@@ -4,6 +4,107 @@
 Версия намеренно продолжает нумерацию приложения в форке `DnsFakeIpServer` (`4.2.6`), чтобы DNS Server считал
 сборки из этого репозитория более новыми, чем уже установленные.
 
+## [4.5.0] - 2026-11-29
+
+### Added
+
+- Ключ `dnsApp.config` `onMappingFailure` (значение по умолчанию `killSwitch`) и его переопределение внутри
+  `configs[].onMappingFailure`: что делать, когда домен попал в `configs[].domains[]`, адрес из пула взят, но пара
+  «фейковый → реальный» не создалась. Значения: `killSwitch` — ответ заменяется на `SERVFAIL`, `passthrough` —
+  остаётся исходный ответ DNS Server, то есть клиент получает реальный адрес. Домен, не попавший ни в один
+  `configs[].domains[]`, неудачей не считается и ключа не касается.
+- `MappingFailure/MappingFailurePolicy.cs` и `MappingFailure/MappingFailurePolicyConfig.cs` — режимы и их разбор:
+  корневой ключ как значение по умолчанию, `configs[].onMappingFailure` как переопределение группы, неизвестное
+  значение роняет `InitializeAsync` с `NotSupportedException` и указанием элемента (`configs[1].onMappingFailure
+  = "..."`). `configs[]` с `disabled: true` нумеруются для сообщений об ошибках так же, как их читает сервер.
+- `MappingFailure/MappingFailureReason.cs`, `MappingFailure/MappingFailedException.cs` и
+  `MappingFailure/MappingAttempt.cs` — причины неудачи (`IIpMap` не принял пары, хранилище маппингов не приняло
+  созданную пару, пул диапазона отдал ноль адресов), внутренняя обёртка отказа и результат
+  `GetFakeAddressesAsync`: подмена либо удалась и есть адреса, либо известна причина.
+- `MappingFailure/ServerFailureResponse.cs` — `SERVFAIL` (`RCODE = 2`) конструктором `DnsDatagram`: сохраняются
+  `ID`, `OPCODE`, `QUESTION`, флаги и OPT-запись исходного ответа, ANSWER/AUTHORITY/ADDITIONAL пустые.
+- `MappingFailure/MappingFailureReporter.cs` — журнал неудач маппинга с защитой от спама: первая неудача группы
+  пишется сразу, дальше не чаще одной строки в минуту на пару «диапазон + причина» либо когда накопилось 50
+  подавленных; в строке указывается, сколько неудач подавлено. Ключ — группа и причина, не домен. Ключ `logging`
+  на эти строки не влияет: `passthrough` не имеет права быть безмолвным. Счётчик всех неудач —
+  `ReportedFailures`.
+- `RangeConfig.OnMappingFailure` — режим конкретной группы конфига.
+- Тесты: `tests/FakeIpDnsApp.Tests/MappingFailure/` — 15 тестов на поведение через фейковый хост (дефолтный
+  `killSwitch` отвечает `SERVFAIL`, `passthrough` отвечает реальным адресом и пишет в журнал,
+  переопределение `configs[].onMappingFailure` поверх корневого, отказ `InitializeAsync` на неизвестном значении,
+  переполнение хранилища маппингов (`maxEntries: 1`) в обоих режимах, `reuseMappings: false`, IPv6, домен вне
+  `domains[]` не считается неудачей, одна строка журнала на повторяющуюся неудачу, восстановление бэкенда),
+  6 тестов на защиту от спама в `MappingFailureReporter` (на `TestTimeProvider`, без сна) и 5 тестов на форму
+  `SERVFAIL`-ответа. Всего — 386 тестов.
+
+### Changed
+
+- Сбой `IIpMap` больше не выбрасывает исключение из `App.PostProcessAsync`: по умолчанию ответ заменяется на
+  `SERVFAIL`. Прежде исключение доходило до DNS Server, а тот перехватывал его и отправлял клиенту прежний ответ
+  — то есть реальный адрес, чего `killSwitch` и должен не допускать.
+- `GetFakeAddressesAsync` возвращает `MappingAttempt<TUint>` (адреса плюс причина неудачи) вместо массива адресов.
+- Адреса неудавшейся аренды возвращаются в пул (`allocator.TryReturn`) и при `killSwitch`, и при `passthrough`;
+  не возвращаются только когда маппинг в `nft` уже создан, а хранилище его не запомнило (`MappingStoreFull`) —
+  эти адреса уже участвуют в маппинге.
+- Поставляемый `dnsApp.config` содержит `"onMappingFailure": "killSwitch"`.
+- `tests/FakeIpDnsApp.Tests/PostProcessing/IpMapFailureTests.cs` проверяет отказ как `SERVFAIL`-ответ, а не как
+  исключение; возврат адресов в пул после сбоя и после серии сбоев проверяются теми же тестами.
+
+## [4.4.0] - 2026-11-29
+
+### Added
+
+- `Mapping/BaseMappingStore.cs`, `Mapping/Ipv4MappingStore.cs` и `Mapping/Ipv6MappingStore.cs` — хранилище
+  маппингов «реальный адрес → фейковый адрес»: открытая адресация с линейным пробингом, три параллельных
+  массива (`TUint[]` ключ, `TUint[]` значение, `uint[]` метка времени), 32 шарды по хешу ключа, запись под
+  `System.Threading.Lock` своей шарды, чтение без монитора (seqlock по версии шарды). Ключ — реальный адрес,
+  а не домен: один реальный адрес на многих доменах даёт одну запись. IPv6 — отдельная реализация на
+  `UInt128`.
+- `Mapping/MappingCapacityPlanner.cs`, `Mapping/MappingStoreSizing.cs`, `Mapping/MappingMemoryPlan.cs` и
+  `Mapping/RangeCapacityRequest.cs` — расчёт ёмкости: размер таблицы считается один раз при старте по
+  `maxEntries`, числу адресов диапазона и бюджету `mappingMemoryLimitBytes`; таблица не растёт в рантайме.
+- Новые ключи `dnsApp.config`: `reuseMappings` (по умолчанию `true`), `mappingTimeout` (`3600`), `maxEntries`
+  (`65536`), `mappingMemoryLimitBytes` (`268435456`), `returnExpiredAddresses` (`false`), `gcInterval` (`3600`),
+  `returnSafetyMargin` (`300`).
+- `PostProcessAsync` сначала ищет фейковый адрес в хранилище по реальному адресу ответа: попадание не тратит
+  адрес из пула и не запускает `nft`. Промах арендует адреса кольцом, одним вызовом `IIpMap` записывает всю
+  аренду и сохраняет пары в хранилище; если аллокатор отдал меньше адресов, чем доменов, ответ урезается до
+  выданного числа. Истёкшая запись — промах, её слот используется новой записью этого же ключа.
+- `TryTakeExpiredAddress` (ключ конфига `returnExpiredAddresses`, по умолчанию выключен): при повторном запросе
+  того же реального адреса его старый фейковый адрес возвращается в пул и кольцу не нужно новое место. Адрес
+  возвращается не раньше, чем через `gcInterval + returnSafetyMargin` секунд после истечения записи, и ровно
+  один раз (метка слота `RecycledExpiresAt`).
+- `App.InitializeAsync` при перечитывании конфига сохраняет аллокаторы **и** хранилища уже известных диапазонов:
+  выданная ранее пара живёт в прежнем хранилище; меняются только `mappingTimeout` и разрешение возврата адресов.
+- Тесты: `tests/FakeIpDnsApp.Tests/Mapping/` — 60 тестов на `Ipv4MappingStore` (попадание, промах, истечение,
+  переиспользование истёкшего слота, переполнение шарды, нулевой ключ, `TryTakeExpiredAddress`, совпадение
+  размера с планом, отсутствие аллокаций в горячем пути), `Ipv6MappingStore` (оба полуслова адреса, ширина
+  слота) и `MappingStoreConcurrencyTests` (16 потоков: одна запись на ключ, одновременные чтение и запись,
+  адрес отдаётся в пул ровно один раз); `Mapping/MappingCapacityPlannerTests` — ~20 тестов на расчёт ёмкости и
+  ограничение бюджетом; `PostProcessing/MappingStoreConfigTests` — 12 тестов на новые ключи конфига через фейковый
+  хост. Всего — 360 тестов.
+- `benchmarks/FakeIpDnsApp.Benchmarks` (BenchmarkDotNet 0.14.0): сравнение хранилища с
+  `ConcurrentDictionary` по скорости и по байтам на запись. В архив приложения не попадает:
+  `build/package.ps1` публикует только `src/FakeIpDnsApp`. Числа — в разделе «Хранилище маппингов и память»
+  в `README.md`.
+
+### Changed
+
+- Метка времени текущей секунды кэшируется на 250 мс: `TimeProvider.GetUtcNow()` стоил ~26 ns на каждый
+  `TryGet`. Подменные часы (тесты) по-прежнему читаются на каждый вызов.
+- `maxTtl` по-прежнему ограничивает только TTL ответа, но теперь участвует в проверке конфига:
+  `maxTtl` > `mappingTimeout` выключает `returnExpiredAddresses` с записью в журнал DNS Server — адрес нельзя
+  выдавать заново, пока запись может жить в `nft`-map.
+- `App.PostProcessAsync` при `reuseMappings: true` больше не обходит кольцо на каждый запрос: повторный запрос
+  домена с тем же реальным адресом получает тот же фейковый адрес. Тесты обхода кольца (`CacheTests`,
+  `AddressReplacementTests`) проверяют его с `reuseMappings: false`.
+- Тестовый конфиг-хелпер `TestConfigs` умеет новые ключи, `AppHarness` отдаёт `Ipv4Stores` и `Ipv6Stores`
+  текущего конфига — тесты проверяют фактическую ёмкость хранилищ и предупреждения о её уменьшении.
+
+### Fixed
+
+- Сборка AAAA-ответа использовала `DnsARecordData` для адресов IPv6 — теперь `DnsAAAARecordData`.
+
 ## [4.3.0] - 2026-11-28
 
 ### Added
