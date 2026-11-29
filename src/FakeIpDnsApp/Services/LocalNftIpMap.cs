@@ -12,17 +12,21 @@ namespace FakeIpDnsApp.Services;
 /// Маппинг фейковых адресов через локальный <c>nft</c>: таблицы и maps уже созданы оператором,
 /// приложение только добавляет и удаляет элементы.
 ///
-/// Один вызов <see cref="CreateMappingsAsync"/> — один запуск <c>nft</c> на семейство адресов: все
-/// пары аренды уезжают
-/// одной командой <c>add element</c> со списком элементов. Предварительное поштучное удаление больше
-/// не нужно: <c>nft add element</c> не эксклюзивен, поэтому свежий ключ добавляется как есть, а
-/// повторная пара с тем же значением — no-op. Запуск <c>nft</c> (процесс плюс netlink-транзакция)
-/// дороже самой команды, поэтому число запусков — главная цель такой схемы.
+/// Вызов <see cref="CreateMappingsAsync"/> — один запуск <c>nft</c> на семейство адресов: все
+/// пары аренды уезжают одной командой <c>add element</c> со списком элементов. Предварительное
+/// поштучное удаление не нужно: <c>nft add element</c> не эксклюзивен, поэтому свежий ключ добавляется
+/// как есть, а повторная пара с тем же значением — no-op. Запуск <c>nft</c> (процесс плюс
+/// netlink-транзакция) дороже самой команды, поэтому число запусков — главная цель такой схемы.
 ///
-/// Заменить значение можно только удалением: <c>add element</c> на уже занятый ключ map
-/// отбивается с <c>File exists</c>. Тогда идёт вторая попытка: <c>delete element</c>
-/// (ошибку удаления не смотрим — ключа могло и не быть) и тот же <c>add element</c>.
-/// Одной командой удалить и добавить нельзя: <c>delete</c> отсутствующего ключа отменил бы весь батч.
+/// Заменить значение можно только удалением: <c>add element</c> на уже занятый ключ map отбивается
+/// с <c>File exists</c>. Тогда идёт вторая попытка из <c>1 + N + 1</c> запусков, где N — число адресов
+/// аренды (его задаёт <c>maxIpv4AddressesPerDomain</c> / <c>maxIpv6AddressesPerDomain</c>):
+/// сначала <c>delete element</c> по одному ключу на запуск, затем тот же <c>add element</c> всеми
+/// парами аренды. Поштучно удалять приходится потому, что транзакция <c>nft</c> атомарна: <c>delete</c>
+/// отсутствующего ключа отменил бы весь батч и оставил на месте занятый ключ, а смешанная аренда
+/// (часть ключей занята другим значением, часть отсутствует) — обычный переход после оборота кольца.
+/// Склеить удаление и добавление в одну команду нельзя по той же причине. Ошибку одиночного удаления
+/// не смотрим: ключа могло и не быть.
 /// </summary>
 public sealed class LocalNftIpMap : IIpMap
 {
@@ -117,8 +121,22 @@ public sealed class LocalNftIpMap : IIpMap
         // фейковый адрес уже занят другим реальным адресом: его нужно освободить перед добавлением
         Logger.WriteLog($"Replace mapping [{string.Join(", ", pairs.Select(x => x.Key))}]");
 
-        var deleteResult = await NftRunner.RunAsync(GetDeleteScript(ipv4, pairs.Select(x => x.Key)), cancellationToken);
+        // ключи аренды освобождаются по одному, каждый своим запуском nft: отсутствующий ключ в списке
+        // отменил бы всю транзакцию delete, и занятый ключ остался бы на своём месте. Ошибка одиночного
+        // удаления не прерывает попытку — ключа могло и не быть; в исключение уходит последний отказ.
+        NftRunResult? deleteFailure = null;
 
+        foreach (var pair in pairs)
+        {
+            var deleteResult = await NftRunner.RunAsync(GetDeleteScript(ipv4, [pair.Key]), cancellationToken);
+
+            if (!deleteResult.Success)
+            {
+                deleteFailure = deleteResult;
+            }
+        }
+
+        // освобождение не проверяется: единственный значимый результат — повторный add всей аренды
         result = await NftRunner.RunAsync(addScript, cancellationToken);
 
         if (result.Success)
@@ -128,7 +146,7 @@ public sealed class LocalNftIpMap : IIpMap
 
         throw new InvalidOperationException(
             $"couldn't map fake ip address. ErrorCode: {result.ExitCode}. {result.StandardError}" +
-            (deleteResult.Success ? "" : $" Delete failed too. ErrorCode: {deleteResult.ExitCode}. {deleteResult.StandardError}"));
+            (deleteFailure is null ? "" : $" Delete failed too. ErrorCode: {deleteFailure.ExitCode}. {deleteFailure.StandardError}"));
     }
 
     private static bool IsElementBusy(NftRunResult result)
