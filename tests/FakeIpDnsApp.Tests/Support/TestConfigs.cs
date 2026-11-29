@@ -29,9 +29,10 @@ public static class TestConfigs
         bool? returnExpiredAddresses = null,
         uint? gcInterval = null,
         uint? returnSafetyMargin = null,
-        long? mappingMemoryLimitBytes = null)
+        long? mappingMemoryLimitBytes = null,
+        string? onMappingFailure = null)
     {
-        return Config(Range(domainsJson, ipv4Range: ipv4Range, maxIpv4AddressesPerDomain: maxIpv4AddressesPerDomain),
+        return Config(Range(domainsJson, ipv4Range: ipv4Range, maxIpv4AddressesPerDomain: maxIpv4AddressesPerDomain, onMappingFailure: onMappingFailure),
             maxTtl, cache,
             reuseMappings: reuseMappings,
             maxEntries: maxEntries,
@@ -55,9 +56,10 @@ public static class TestConfigs
         bool? returnExpiredAddresses = null,
         uint? gcInterval = null,
         uint? returnSafetyMargin = null,
-        long? mappingMemoryLimitBytes = null)
+        long? mappingMemoryLimitBytes = null,
+        string? onMappingFailure = null)
     {
-        return Config(Range(domainsJson, ipv4Range: null, ipv6Range: ipv6Range, maxIpv6AddressesPerDomain: maxIpv6AddressesPerDomain),
+        return Config(Range(domainsJson, ipv4Range: null, ipv6Range: ipv6Range, maxIpv6AddressesPerDomain: maxIpv6AddressesPerDomain, onMappingFailure: onMappingFailure),
             maxTtl, cache,
             reuseMappings: reuseMappings,
             maxEntries: maxEntries,
@@ -103,7 +105,8 @@ public static class TestConfigs
         string? ipv6Range = null,
         int maxIpv4AddressesPerDomain = 1,
         int maxIpv6AddressesPerDomain = 1,
-        bool disabled = false)
+        bool disabled = false,
+        string? onMappingFailure = null)
     {
         var keys = new List<string>
         {
@@ -111,6 +114,11 @@ public static class TestConfigs
             $"\"maxIpv4AddressesPerDomain\": {maxIpv4AddressesPerDomain}",
             $"\"maxIpv6AddressesPerDomain\": {maxIpv6AddressesPerDomain}"
         };
+
+        if (onMappingFailure is not null)
+        {
+            keys.Add($"\"onMappingFailure\": \"{onMappingFailure}\"");
+        }
 
         if (ipv4Range is not null)
         {
@@ -148,7 +156,8 @@ public static class TestConfigs
         bool? returnExpiredAddresses = null,
         uint? gcInterval = null,
         uint? returnSafetyMargin = null,
-        long? mappingMemoryLimitBytes = null)
+        long? mappingMemoryLimitBytes = null,
+        string? onMappingFailure = null)
     {
         var keys = new List<string>
         {
@@ -195,6 +204,11 @@ public static class TestConfigs
         if (mappingMemoryLimitBytes is not null)
         {
             keys.Add($"\"mappingMemoryLimitBytes\": {mappingMemoryLimitBytes.Value}");
+        }
+
+        if (onMappingFailure is not null)
+        {
+            keys.Add($"\"onMappingFailure\": \"{onMappingFailure}\"");
         }
 
         keys.Add($"\"configs\": [{configsJson}]");

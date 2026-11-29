@@ -9,33 +9,31 @@ using Xunit;
 namespace FakeIpDnsApp.Tests.PostProcessing;
 
 /// <summary>
-/// Сбой бэкенда маппинга: запрос не доходит до клиента, а выданные адреса возвращаются в пул
-/// и выдаются следующему запросу заново.
+/// Сбой бэкенда маппинга: клиент получает отказ (SERVFAIL — значение по умолчанию ключа
+/// onMappingFailure), выданные адреса возвращаются в пул и выдаются следующему запросу заново.
+///
+/// Исключения из пост-процессора здесь нет ни при каком режиме: DNS Server перехватывает его и отправляет
+/// клиенту прежний ответ, то есть реальный адрес.
 /// </summary>
 public sealed class IpMapFailureTests
 {
     [Fact]
-    public async Task MappingFailure_PropagatesExceptionToDnsServer()
+    public async Task MappingFailure_AnswersServFailInsteadOfThrowing()
     {
         using var harness = await AppHarness.CreateAsync(TestConfigs.Ipv4());
 
         harness.SetUpstreamIpv4("example.com", "93.184.216.34");
         harness.IpMap.FailWith = new InvalidOperationException("nft is unavailable");
 
-        var task = Assert.ThrowsAsync<InvalidOperationException>(
-            () => harness.Application.PostProcessAsync(
-                DnsMessages.Request("example.com", DnsResourceRecordType.A),
-                harness.ClientEndpoint,
-                harness.Protocol,
-                harness.Server.GetResponseFor(DnsMessages.Request("example.com", DnsResourceRecordType.A))
-            )
-        );
+        var outcome = await harness.QueryAsync("example.com", DnsResourceRecordType.A);
 
-        var exception = await task;
-
-        Assert.Equal("nft is unavailable", exception.Message);
+        Assert.Equal(DnsResponseCode.ServerFailure, outcome.Rcode);
+        Assert.Empty(outcome.Answer);
         Assert.Single(harness.IpMap.Attempts);
         Assert.True(harness.IpMap.Attempts[0].Failed);
+
+        // причину отказа оператор видит в журнале DNS Server
+        Assert.Contains(harness.LogMessages, m => m.Contains("nft is unavailable"));
     }
 
     [Fact]
@@ -46,9 +44,7 @@ public sealed class IpMapFailureTests
         harness.SetUpstreamIpv4("example.com", "93.184.216.34");
 
         harness.IpMap.FailWith = new InvalidOperationException("agent unavailable");
-        await Assert.ThrowsAsync<InvalidOperationException>(
-            () => harness.QueryAsync("example.com", DnsResourceRecordType.A)
-        );
+        await harness.QueryAsync("example.com", DnsResourceRecordType.A);
 
         harness.IpMap.FailWith = null;
         var retried = await harness.QueryAsync("example.com", DnsResourceRecordType.A);
@@ -66,9 +62,7 @@ public sealed class IpMapFailureTests
         harness.SetUpstreamIpv4("example.com", "1.1.1.1", "2.2.2.2", "3.3.3.3");
 
         harness.IpMap.FailWith = new InvalidOperationException("agent unavailable");
-        await Assert.ThrowsAsync<InvalidOperationException>(
-            () => harness.QueryAsync("example.com", DnsResourceRecordType.A)
-        );
+        await harness.QueryAsync("example.com", DnsResourceRecordType.A);
 
         harness.IpMap.FailWith = null;
         var retried = await harness.QueryAsync("example.com", DnsResourceRecordType.A);
@@ -87,9 +81,7 @@ public sealed class IpMapFailureTests
         harness.SetUpstreamIpv4("example.com", "93.184.216.34");
         harness.IpMap.FailWith = new InvalidOperationException("agent unavailable");
 
-        await Assert.ThrowsAsync<InvalidOperationException>(
-            () => harness.QueryAsync("example.com", DnsResourceRecordType.A)
-        );
+        await harness.QueryAsync("example.com", DnsResourceRecordType.A);
 
         Assert.Empty(harness.Server.Cache.CachedResponses);
     }
@@ -104,9 +96,9 @@ public sealed class IpMapFailureTests
 
         for (var i = 0; i < 5; i++)
         {
-            await Assert.ThrowsAsync<InvalidOperationException>(
-                () => harness.QueryAsync("example.com", DnsResourceRecordType.A)
-            );
+            var outcome = await harness.QueryAsync("example.com", DnsResourceRecordType.A);
+
+            Assert.Equal(DnsResponseCode.ServerFailure, outcome.Rcode);
         }
 
         harness.IpMap.FailWith = null;
@@ -125,9 +117,7 @@ public sealed class IpMapFailureTests
         harness.SetUpstreamIpv4("b.example.com", "2.2.2.2");
 
         harness.IpMap.FailWith = new InvalidOperationException("agent unavailable");
-        await Assert.ThrowsAsync<InvalidOperationException>(
-            () => harness.QueryAsync("a.example.com", DnsResourceRecordType.A)
-        );
+        await harness.QueryAsync("a.example.com", DnsResourceRecordType.A);
 
         harness.IpMap.FailWith = null;
         var b = await harness.QueryAsync("b.example.com", DnsResourceRecordType.A);

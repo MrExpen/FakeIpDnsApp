@@ -12,6 +12,7 @@ using DnsServerCore.ApplicationCommon;
 using FakeIpDnsApp.Allocators;
 using FakeIpDnsApp.Extensions;
 using FakeIpDnsApp.Mapping;
+using FakeIpDnsApp.MappingFailure;
 using FakeIpDnsApp.Services;
 using TechnitiumLibrary;
 using TechnitiumLibrary.Net.Dns;
@@ -57,6 +58,11 @@ public sealed class App : IDnsApplication, IDnsPostProcessor
     private uint MappingTimeout;
     private uint GcInterval;
     private uint ReturnSafetyMargin;
+
+    /// <summary>Режим при неудачном маппинге по умолчанию для всех диапазонов (корень конфига).</summary>
+    private MappingFailurePolicy FailurePolicy = MappingFailurePolicyConfig.Default;
+
+    private MappingFailureReporter Failures = null!;
 
     private FrozenDictionary<string, int> DomainToRange = null!;
     private FrozenDictionary<string, int>.AlternateLookup<ReadOnlySpan<char>> Lookup;
@@ -126,6 +132,14 @@ public sealed class App : IDnsApplication, IDnsPostProcessor
         ReuseMappings = jsonConfig.GetPropertyValue("reuseMappings", true);
         ReturnExpiredAddresses = jsonConfig.GetPropertyValue("returnExpiredAddresses", false);
 
+        // Режим при неудачном маппинге: корень конфига задаёт значение по умолчанию, элемент configs[]
+        // переопределяет его для своей группы доменов.
+        FailurePolicy = MappingFailurePolicyConfig.ReadGlobal(jsonConfig);
+
+        // Неудачный маппинг пишется в журнал всегда и при passthrough, и при killSwitch: logging относится
+        // к строкам nft, а оператор должен видеть и отказ, и отдачу реального адреса.
+        Failures = new MappingFailureReporter(new DnsServerLogger(dnsServer));
+
         var maxEntries = jsonConfig.GetPropertyValue("maxEntries", MappingCapacityPlanner.DefaultMaxEntries);
         var memoryLimit = jsonConfig.GetPropertyValue("mappingMemoryLimitBytes", MappingCapacityPlanner.DefaultMemoryBudgetBytes);
 
@@ -180,7 +194,8 @@ public sealed class App : IDnsApplication, IDnsPostProcessor
                 setup.MaxIpv4AddressesPerDomain,
                 setup.MaxIpv6AddressesPerDomain,
                 ipv4Store,
-                ipv6Store));
+                ipv6Store,
+                setup.OnMappingFailure));
 
             foreach (var domain in setup.Domains)
             {
@@ -304,9 +319,15 @@ public sealed class App : IDnsApplication, IDnsPostProcessor
                     aRecords.Select(x => x.Record!.Address).ToArray()
                 );
 
+                if (!fakeIpv4.Success)
+                {
+                    // маппинг не создался: режим группы решает, отказ ли это для клиента или исходный ответ
+                    return HandleMappingFailure(config, domain, fakeIpv4.Reason, fakeIpv4.Detail, response);
+                }
+
                 answers =
                 [
-                    .. fakeIpv4.Zip(aRecords)
+                    .. fakeIpv4.Addresses.Zip(aRecords)
                         .Select(zip => new DnsResourceRecord(
                             domain,
                             DnsResourceRecordType.A,
@@ -336,9 +357,14 @@ public sealed class App : IDnsApplication, IDnsPostProcessor
                     aaaaRecords.Select(x => x.Record!.Address).ToArray()
                 );
 
+                if (!fakeIpv6.Success)
+                {
+                    return HandleMappingFailure(config, domain, fakeIpv6.Reason, fakeIpv6.Detail, response);
+                }
+
                 answers =
                 [
-                    .. fakeIpv6.Zip(aaaaRecords)
+                    .. fakeIpv6.Addresses.Zip(aaaaRecords)
                         .Select(zip => new DnsResourceRecord(
                             domain,
                             DnsResourceRecordType.AAAA,
@@ -364,15 +390,18 @@ public sealed class App : IDnsApplication, IDnsPostProcessor
         return result;
     }
 
-    private List<(Ipv4Allocator? Ipv4Allocator, Ipv6Allocator? Ipv6Allocator, int MaxIpv4AddressesPerDomain, int MaxIpv6AddressesPerDomain, string[] Domains)> ReadRangeSetups(
+    private List<(Ipv4Allocator? Ipv4Allocator, Ipv6Allocator? Ipv6Allocator, int MaxIpv4AddressesPerDomain, int MaxIpv6AddressesPerDomain, string[] Domains, MappingFailurePolicy OnMappingFailure)> ReadRangeSetups(
         JsonElement jsonConfig,
         Ipv4AllocatorFactory ipv4AllocatorFactory,
         Ipv6AllocatorFactory ipv6AllocatorFactory)
     {
-        var setups = new List<(Ipv4Allocator?, Ipv6Allocator?, int, int, string[])>();
+        var setups = new List<(Ipv4Allocator?, Ipv6Allocator?, int, int, string[], MappingFailurePolicy)>();
+        var index = 0;
 
         foreach (var rangeConfig in jsonConfig.GetProperty("configs").EnumerateArray())
         {
+            var where = $"configs[{index++}].{MappingFailurePolicyConfig.Key}";
+
             if (rangeConfig.GetPropertyValue("disabled", false))
             {
                 continue;
@@ -399,7 +428,8 @@ public sealed class App : IDnsApplication, IDnsPostProcessor
                 ipv6Allocator,
                 rangeConfig.GetPropertyValue("maxIpv4AddressesPerDomain", 1),
                 rangeConfig.GetPropertyValue("maxIpv6AddressesPerDomain", 1),
-                domains));
+                domains,
+                MappingFailurePolicyConfig.ReadRange(rangeConfig, FailurePolicy, where)));
         }
 
         return setups;
@@ -433,8 +463,14 @@ public sealed class App : IDnsApplication, IDnsPostProcessor
     /// Порядок адресов ответа сохраняется, а маппинг через <see cref="IIpMap"/> создаётся одной пачкой на
     /// все новые адреса — как и без хранилища. Повторы одного реального адреса в одном ответе получают
     /// один фейковый адрес.
+    ///
+    /// Неудача маппинга сюда приходит как <see cref="MappingFailedException"/> и превращается в причину
+    /// неудачи результата: за <see cref="PostProcessAsync"/> исключение не выходит ни при каком режиме.
+    ///
+    /// Укороченный ответ (арендован остаток хвоста диапазона) неудачей не считается: все оставшиеся в
+    /// ответе фейковые адреса маппинг имеют, а лишние записи отрезаны — как и без хранилища маппинга.
     /// </summary>
-    private async Task<TUint[]> GetFakeAddressesAsync<TUint>(
+    private async Task<MappingAttempt<TUint>> GetFakeAddressesAsync<TUint>(
         BaseIpAllocator<TUint> allocator,
         BaseMappingStore<TUint> store,
         IReadOnlyList<IPAddress> realAddresses,
@@ -494,12 +530,34 @@ public sealed class App : IDnsApplication, IDnsPostProcessor
         for (var r = 0; r < reclaimedCount; r++)
         {
             // пара адресов уже в маппинге (её никто не удалял), поэтому заново создаётся только запись
-            store.TryPut(real[reclaimed[r]], fake[reclaimed[r]]);
+            if (!store.TryPut(real[reclaimed[r]], fake[reclaimed[r]]))
+            {
+                return MappingAttempt<TUint>.Failed(
+                    MappingFailureReason.MappingStoreFull,
+                    DescribeStoreFull(store));
+            }
         }
 
         if (missingCount > 0)
         {
-            var lease = await AllocateAndMapIpAddress(allocator, store, real, missing, missingCount, cancellationToken);
+            IpLease<TUint> lease;
+
+            try
+            {
+                lease = await AllocateAndMapIpAddress(allocator, store, real, missing, missingCount, cancellationToken);
+            }
+            catch (MappingFailedException ex)
+            {
+                return MappingAttempt<TUint>.Failed(ex.Reason, ex.Detail);
+            }
+
+            if (lease.Count == 0)
+            {
+                // адреса не отдали ни одной записи промаха: подменять нечего ни при каком режиме
+                return MappingAttempt<TUint>.Failed(
+                    MappingFailureReason.AddressPoolExhausted,
+                    $"range {allocator.Range.Begin} allocated no address for {missingCount} answer record(s)");
+            }
 
             // остатка диапазона может не хватить на все записи промаха: арендуется ровно сколько осталось,
             // а хвост ответа без адресов отрезается — как и без хранилища маппинга
@@ -522,12 +580,15 @@ public sealed class App : IDnsApplication, IDnsPostProcessor
             }
         }
 
-        return usable == count ? fake : fake[..usable];
+        return MappingAttempt<TUint>.Succeeded(usable == count ? fake : fake[..usable]);
     }
 
     /// <summary>
     /// Арендует адреса для записей промаха и создаёт их маппинг, а успешную аренду записывает в
     /// хранилище маппингов.
+    ///
+    /// Отказ поднимается как <see cref="MappingFailedException"/>: бэкенд не принял пары либо хранилище
+    /// не запомнило созданную пару. Аренда возвращается в пул только когда маппинга нет.
     /// </summary>
     private async Task<IpLease<TUint>> AllocateAndMapIpAddress<TUint>(
         BaseIpAllocator<TUint> allocator,
@@ -553,23 +614,88 @@ public sealed class App : IDnsApplication, IDnsPostProcessor
 
             await IpMap!.CreateMappingsAsync(mappings, MaxTtl, cancellationToken);
         }
-        catch
+        catch (Exception ex)
         {
             // Маппинг не создан, значит адреса никому не отдали: пробуем вернуть их в пул.
             // Вернутся только те, что никто не успел арендовать после нас.
             allocator.TryReturn(lease);
-            throw;
+
+            throw new MappingFailedException(MappingFailureReason.IpMapFailed, ex.Message, ex);
         }
 
         if (ReuseMappings)
         {
+            var stored = true;
+
             for (var m = 0; m < lease.Count; m++)
             {
-                store.TryPut(real[missing[m]], unchecked(lease.StartAddress + TUint.CreateTruncating((uint)m)));
+                stored &= store.TryPut(real[missing[m]], unchecked(lease.StartAddress + TUint.CreateTruncating((uint)m)));
+            }
+
+            if (!stored)
+            {
+                // маппинг в nft создан, но хранилище его не запомнило: следующий запрос того же реального
+                // адреса арендует новый адрес и перезапишет чужую пару, то есть одной устойчивой пары на
+                // реальный адрес больше нет. Аренда остаётся: её адреса в маппинге уже участвуют
+                throw new MappingFailedException(
+                    MappingFailureReason.MappingStoreFull,
+                    DescribeStoreFull(store));
             }
         }
 
         return lease;
+    }
+
+    /// <summary>
+    /// Неудачный маппинг домена, который найден в <c>configs[]</c>: режим группы решает, что получит
+    /// клиент.
+    ///
+    /// <c>killSwitch</c> — <see cref="DnsResponseCode.ServerFailure"/> от <see cref="ServerFailureResponse"/>,
+    /// <c>passthrough</c> — исходный ответ DNS Server, то есть реальный адрес. Исключения наружу нет ни в
+    /// одном режиме: DNS Server перехватывает исключение пост-процессора, пишет его в свой журнал и
+    /// отправляет клиенту прежний ответ (DnsServer.PostProcessQueryAsync) — реальный адрес, чего режим
+    /// <c>killSwitch</c> и не допускает.
+    ///
+    /// Ответ не кэшируется: подмены в нём нет, а кэш такой ответ прожил бы до TTL исходной записи.
+    /// </summary>
+    private DnsDatagram HandleMappingFailure(
+        RangeConfig config,
+        string domain,
+        MappingFailureReason reason,
+        string? detail,
+        DnsDatagram response)
+    {
+        var policy = config.OnMappingFailure;
+
+        Failures.Report(DescribeRanges(config), domain, policy, reason, detail);
+
+        return policy == MappingFailurePolicy.Passthrough
+            ? response
+            : ServerFailureResponse.Create(response);
+    }
+
+    /// <summary>Описание группы конфига для журнала: её фейковые диапазоны.</summary>
+    private static string DescribeRanges(RangeConfig config)
+    {
+        var ranges = new List<string>();
+
+        if (config.Ipv4Allocator is not null)
+        {
+            ranges.Add($"{config.Ipv4Allocator.Range.Begin} ({config.Ipv4Allocator.Range.AddressCount} addresses)");
+        }
+
+        if (config.Ipv6Allocator is not null)
+        {
+            ranges.Add($"{config.Ipv6Allocator.Range.Begin} ({config.Ipv6Allocator.Range.AddressCount} addresses)");
+        }
+
+        return string.Join(", ", ranges);
+    }
+
+    private static string DescribeStoreFull<TUint>(BaseMappingStore<TUint> store)
+        where TUint : struct, IBinaryInteger<TUint>
+    {
+        return $"the store of {store.MaxEntries} entries has no room for a new pair of this range";
     }
 
     /// <summary>

@@ -15,6 +15,9 @@ public sealed record QueryOutcome(DnsDatagram Request, DnsDatagram ServerRespons
     /// <summary>Приложение выбросил запрос (контракт пост-процессора: null).</summary>
     public bool IsDropped => Result is null;
 
+    /// <summary>RCODE ответа, который приложение вернуло серверу.</summary>
+    public DnsResponseCode Rcode => Result!.RCODE;
+
     /// <summary>Ответ сервера возвращён без изменений - подмены не было.</summary>
     public bool IsUnchanged => ReferenceEquals(Result, ServerResponse);
 
