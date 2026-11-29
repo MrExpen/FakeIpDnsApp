@@ -128,8 +128,8 @@ detached checkout на теге и при смене версии переклю
    (`File exists`) — второй запуск с `delete element` плюс тот же `add`. Не возвращать поштучный
    `delete element` на каждый адрес (это было `N+1` процессов на аренду) и не склеивать `delete`+`add` в один
    батч: `delete` отсутствующего ключа отменил бы весь батч. Проверка — `tests/FakeIpDnsApp.Tests/Nft/`.
-   Имена берутся из конфига, семейства зафиксированы per-family: IPv4 — таблица `ip <ipv4TableName>` +
-   map `<ipv4MapName>`, IPv6 — таблица `ip6 <ipv6TableName>` + map `<ipv6MapName>` (`GetTarget` в
+   Имена берутся из конфига, семейства зафиксированы per-family: IPv4 — `table ip <ipv4TableName>` +
+   map `<ipv4MapName>`, IPv6 — `table ip6 <ipv6TableName>` + map `<ipv6MapName>` (`GetTarget` в
    `Services/LocalNftIpMap.cs`). `inet` в скриптах быть не должно и ключа семейства таблицы не заводим:
    оператор обязан иметь `table ip <name>` и `table ip6 <name>` (проверка — `scripts/nft-family-check.sh`).
    Само создание таблиц и карт в скрипты приложения не добавлять. Параметр `ttl` в `LocalNftIpMap` не
